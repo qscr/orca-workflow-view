@@ -1,0 +1,2706 @@
+// The plugin's worker: the CLI bridge, orchestration snapshot, gate/task management and
+// template materialization. Runs for as long as the plugin is enabled (it owns a status
+// bar item), polls a light refresh, and pushes 'state.changed' to open panels.
+import { Bridge, BridgeError, expandHome, shellPath, sleep } from './bridge'
+import type { WfGate, WfJob, WfRun, WfSnapshot, WfSpecialist, WfStep, WfTask, WfTemplate, WfWorker } from './protocol'
+import { applyPlaceholders, materialize, parseTemplate, rechecksDue, topoUnits } from './workflow'
+import { parseYaml, type YamlValue } from './yaml'
+import { homedir } from 'node:os'
+import { existsSync } from 'node:fs'
+import type { OrcaWorkerApi } from 'orca/worker'
+
+const DEFAULT_LIBRARY = '~/orca-plugins/workflow-view/workflows'
+const DEFAULT_REFRESH_MS = 10_000
+const MIN_REFRESH_MS = 2_000
+const MAX_REFRESH_MS = 120_000
+
+function clampRefresh(value: unknown): number {
+  const n = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(n)) return DEFAULT_REFRESH_MS
+  return Math.min(MAX_REFRESH_MS, Math.max(MIN_REFRESH_MS, Math.round(n)))
+}
+
+type Envelope<T> = { ok: boolean; result: T; error?: { message?: string } }
+
+function shellQuote(text: string): string {
+  return `'${text.replace(/'/g, "'\\''")}'`
+}
+
+function toBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text)
+  let binary = ''
+  for (const b of bytes) binary += String.fromCharCode(b)
+  return btoa(binary)
+}
+
+function fromBase64(text: string): string {
+  const bytes = Uint8Array.from(atob(text.replace(/\s+/g, '')), (c) => c.charCodeAt(0))
+  return new TextDecoder().decode(bytes)
+}
+
+/** Pulls the first JSON document out of terminal output that may carry markers around it. */
+function extractJson(text: string): string {
+  const trimmed = text.trim()
+  const first = trimmed.indexOf('{')
+  const last = trimmed.lastIndexOf('}')
+  return first >= 0 && last > first ? trimmed.slice(first, last + 1) : trimmed
+}
+
+function asArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : []
+}
+
+/** The concise CLI view packs arrays (deps, options) as JSON strings; accept both shapes. */
+function stringList(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String)
+  if (typeof value === 'string' && value.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(value)
+      return Array.isArray(parsed) ? parsed.map(String) : []
+    } catch {
+      return []
+    }
+  }
+  return []
+}
+
+function field(record: Record<string, unknown>, ...names: string[]): unknown {
+  for (const name of names) {
+    if (record[name] !== undefined && record[name] !== null) return record[name]
+  }
+  return null
+}
+
+let stopTimer: (() => void) | null = null
+let activeBridge: Bridge | null = null
+
+/** Test seam: the agent boot wait before verifying the coordinator terminal. */
+export const coordLaunch = { bootWaitMs: 8_000 }
+
+export default function activate(orca: OrcaWorkerApi): void {
+  const bridge = new Bridge(orca)
+  activeBridge = bridge
+  let everUsed = false
+  let refreshing = false
+  // Эпоха панели: растёт при каждом перезапуске воркера (dev reload, вкл/выкл плагина).
+  // Открытая панель запоминает эпоху своей загрузки и при несовпадении перезагружает
+  // документ сама — иначе после dev-reload живёт «зомби» со старым JS и старым состоянием.
+  let panelEpoch = Date.now()
+  void orca.storage.get('panel.epoch').then((stored) => {
+    const next = (typeof stored === 'number' ? stored : 0) + 1
+    panelEpoch = next
+    void orca.storage.set('panel.epoch', next).catch(() => undefined)
+  }).catch(() => undefined)
+  let lastSnapshot = ''
+  stopTimer = null
+
+  // ---- bridge helpers -------------------------------------------------------------------------
+
+  async function cli<T>(command: string, timeoutMs?: number): Promise<T> {
+    const envelope = await bridge.json<Envelope<T>>(command, timeoutMs)
+    if (envelope && envelope.ok === true) return envelope.result
+    throw new BridgeError(
+      (envelope && envelope.error && envelope.error.message) || `команда не удалась: ${command.slice(0, 120)}`,
+      'cli_error'
+    )
+  }
+
+  // ---- snapshot --------------------------------------------------------------------------------
+
+  /** Storage reads on the request path are raced: a hung storage call must not take the
+   *  request (and the bridge queue behind it) down with it. */
+  function storageGet<T>(key: string): Promise<T | null> {
+    return Promise.race([
+      orca.storage.get(key).catch(() => null),
+      sleep(3_000).then(() => null)
+    ]) as Promise<T | null>
+  }
+
+  async function listRuns(): Promise<WfRun[]> {
+    const result = await cli<{ runs?: unknown } | unknown[]>('orca orchestration run-list --limit 20 --json')
+    const rows: Record<string, unknown>[] = Array.isArray(result)
+      ? (result as Record<string, unknown>[])
+      : asArray<Record<string, unknown>>(result.runs)
+    // Несколько ранов могут делить один ворктри (перезапуски в одно имя): панель привязывается
+    // к новейшему. created_at в строках CLI нет — одним запросом из orchestration.db.
+    const runCreatedAt = new Map<string, string>()
+    const runUpdatedAt = new Map<string, string>()
+    // Живые сессии ранов: координаторский чат (handle среди живых терминалов Орки) и
+    // работающие воркеры — история помечает активные, чтобы человек не снёс ран под агентом.
+    // Handle в базе живёт и после смерти чата, поэтому сверяем со списком терминалов.
+    const runHandle = new Map<string, string>()
+    const runSessionLive = new Map<string, boolean>()
+    const runLive = new Map<string, number>()
+    try {
+      const db = `${homedir()}/Library/Application Support/orca/orchestration.db`
+      const created = await bridge.run(
+        `sqlite3 ${shellQuote(db)} "SELECT id, created_at, updated_at FROM runs;"`
+      )
+      for (const line of created.split('\n')) {
+        const parts = line.split('|')
+        if (parts.length >= 2) {
+          runCreatedAt.set(parts[0].trim(), parts[1].trim())
+          if (parts.length >= 3) runUpdatedAt.set(parts[0].trim(), parts[2].trim())
+        }
+      }
+      const coords = await bridge.run(
+        `sqlite3 ${shellQuote(db)} "SELECT id, coordinator_handle, coordinator_orca_session_id, coordinator_orca_session_id_generation, consumer_generation FROM runs;"`
+      )
+      for (const line of coords.split('\n')) {
+        const parts = line.split('|')
+        if (parts.length < 5) continue
+        const [id, handle, sessionId, gen, consumer] = parts.map((x) => x.trim())
+        if (handle !== '') runHandle.set(id, handle)
+        runSessionLive.set(id, sessionId !== '' && gen !== '' && gen === consumer)
+      }
+      const live = await bridge.run(
+        `sqlite3 ${shellQuote(db)} "SELECT dc.run_id, COUNT(*) FROM worker_dispatches wd JOIN dispatch_contexts dc ON wd.dispatch_id = dc.id WHERE wd.state IN ('starting','ready') GROUP BY dc.run_id;"`
+      )
+      for (const line of live.split('\n')) {
+        const bar = line.indexOf('|')
+        if (bar > 0) runLive.set(line.slice(0, bar).trim(), Number(line.slice(bar + 1).trim()) || 0)
+      }
+    } catch {
+      // без дат панель возьмёт первый подходящий ран ворктри, как раньше
+    }
+    let liveTerminals: Set<string> | null = null
+    if (runHandle.size > 0) {
+      try {
+        const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string }> } }>('orca terminal list --json')
+        liveTerminals = new Set((listing.result?.terminals ?? []).map((t) => t.handle ?? '').filter(Boolean))
+      } catch {
+        // мост занят — считаем чаты по handle как живые (лучше лишний бейдж, чем ложное «можно удалять»)
+      }
+    }
+    const out: WfRun[] = []
+    for (const row of rows) {
+      const runId = String(field(row, 'runId', 'id') ?? '')
+      let projectPath: string | null = null
+      let worktreePath: string | null = null
+      try {
+        const meta = await storageGet<{ projectPath?: unknown; worktreePath?: unknown }>(`runmeta.${runId}`)
+        if (meta && typeof meta === 'object') {
+          const wp = meta.worktreePath
+          if (typeof wp === 'string' && wp !== '') worktreePath = wp
+        }
+        if (meta && typeof meta === 'object') {
+          const path = meta.projectPath
+          if (typeof path === 'string' && path !== '') projectPath = path
+        }
+        // AutoState knows the run's own worktree even when runmeta already carried the project.
+        const auto = await storageGet<{ repoPath?: unknown; worktreeName?: unknown; worktreePath?: unknown }>(`auto.${runId}`)
+        if (auto && typeof auto === 'object') {
+          const path = auto.repoPath
+          if (!projectPath && typeof path === 'string' && path !== '') projectPath = path
+          if (typeof auto.worktreePath === 'string' && auto.worktreePath !== '') worktreePath = auto.worktreePath
+          else if (worktreePath === null && typeof auto.worktreeName === 'string' && typeof path === 'string' && path !== '') {
+            worktreePath = `${homedir()}/orca/workspaces/${path.split('/').filter(Boolean).pop()}/${auto.worktreeName}`
+          }
+        }
+      } catch {
+        // metadata is an extra; the run still lists without a project
+      }
+      const handle = runHandle.get(runId)
+      out.push({
+        runId,
+        objective: String(field(row, 'objective') ?? ''),
+        projectPath,
+        worktreePath,
+        createdAt: runCreatedAt.get(runId) ?? null,
+        updatedAt: runUpdatedAt.get(runId) ?? null,
+        hasCoordinator:
+          (runSessionLive.get(runId) ?? false) ||
+          (handle !== undefined && (liveTerminals === null || liveTerminals.has(handle))),
+        liveWorkers: runLive.get(runId) ?? 0
+      })
+    }
+    return out
+  }
+
+  async function snapshot(runId: string | null): Promise<WfSnapshot> {
+    const at = Date.now()
+    const runs = await listRuns()
+    if (!runId) {
+      return { at, run: null, tasks: [], gates: [], workers: [], error: null, pilot: null }
+    }
+    const run = runs.find((r) => r.runId === runId) ?? (runId ? { runId, objective: '', projectPath: null, worktreePath: null, createdAt: null } : null)
+    const [taskRows, readyRows, gateRows, workerRows] = await Promise.all([
+      cli<{ tasks?: unknown }>(`orca orchestration task-list --run ${shellQuote(runId)} --json`),
+      cli<{ tasks?: unknown }>(`orca orchestration task-list --run ${shellQuote(runId)} --ready --brief --json`),
+      cli<{ gates?: unknown }>(`orca orchestration gate-list --run ${shellQuote(runId)} --full --json`),
+      cli<{ workers?: unknown; dispatches?: unknown }>(`orca orchestration worker-list --run ${shellQuote(runId)} --json`)
+    ])
+    const readyIds = new Set(
+      asArray<Record<string, unknown>>(readyRows.tasks).map((row) => String(field(row, 'id') ?? ''))
+    )
+    const tasks: WfTask[] = asArray<Record<string, unknown>>(taskRows.tasks).map((row) => {
+      const id = String(field(row, 'id') ?? '')
+      const rawStatus = String(field(row, 'status') ?? 'unknown')
+      const dispatch = String(field(row, 'dispatchId') ?? '') || null
+      return {
+        id,
+        title: String(field(row, 'taskTitle', 'title') ?? ''),
+        status: dispatch ? 'dispatched' : readyIds.has(id) ? 'ready' : normalizeStatus(rawStatus),
+        deps: stringList(field(row, 'deps')),
+        order: null,
+        optional: false,
+        swarm: { enabled: false, limit: null },
+        expectsVerdict: false,
+        skipped: false,
+        dispatchId: dispatch,
+        agent: null,
+        model: null,
+        fallback: [],
+        parentTaskId: null
+      }
+    })
+    // Template config from instantiate: agent and model per task, when we raised the run.
+    // Одно пустое чтение storage (сбой цикла) обнуляет ВСЕ штампы — порядок флоу и метки
+    // деградируют («вне шаблона» под каждым шагом). Повторяем чтение: одиночный сбой
+    // не должен доходить до снапшота.
+    let autoStored = await orca.storage.get(`auto.${runId}`).catch(() => null)
+    if (!autoStored) {
+      await sleep(300)
+      autoStored = await orca.storage.get(`auto.${runId}`).catch(() => null)
+    }
+    // Явные пропуски через гейт (опция skip): задача закрыта в движке как completed, но не
+    // выполнялась. Движок статуса «пропущен» не знает — истина только здесь.
+    const skippedStored = await storageGet<Record<string, unknown>>(`skipped.${runId}`).catch(() => null)
+    const skippedSet = new Set(
+      skippedStored && typeof skippedStored === 'object' ? Object.keys(skippedStored).filter((k) => k !== '') : []
+    )
+    let autoGates: Record<string, { goto?: string | null }> = {}
+    if (autoStored && typeof autoStored === 'object') {
+      const autoData = (autoStored as {
+        tasks?: Record<string, { agent?: string; model?: string | null; fallback?: string[] }>
+        children?: Record<string, string>
+        optionals?: Record<string, { parentTaskId: string }>
+        gates?: Record<string, { goto?: string | null }>
+      }) ?? {}
+      autoGates = autoData.gates ?? {}
+      const autoTasks = autoData.tasks ?? {}
+      for (const task of tasks) {
+        const cfg = autoTasks[task.id]
+        if (cfg) {
+          task.agent = cfg.agent ?? task.agent
+          task.model = cfg.model ?? null
+          task.fallback = cfg.fallback ?? []
+          task.order = typeof cfg.order === 'number' ? cfg.order : null
+        }
+        task.parentTaskId = autoData.children?.[task.id] ?? autoData.optionals?.[task.id]?.parentTaskId ?? null
+        if (autoData.optionals?.[task.id]) task.optional = true
+        task.skipped = skippedSet.has(task.id)
+      }
+    }
+    for (const task of tasks) task.skipped = skippedSet.has(task.id)
+    // Manual agent notes for runs raised before per-step configuration existed.
+    const agentsStored = await orca.storage.get(`agents.${runId}`)
+    if (agentsStored && typeof agentsStored === 'object') {
+      const noted = agentsStored as Record<string, string>
+      for (const task of tasks) {
+        const agent = noted[task.id]
+        if (agent && !task.agent) task.agent = agent
+      }
+    }
+    const byTitleAgent = new Map(
+      asArray<Record<string, unknown>>(workerRows.workers ?? workerRows.dispatches).map((row) => [
+        String(field(row, 'taskId') ?? ''),
+        String(field(row, 'agent') ?? '') || null
+      ])
+    )
+    for (const task of tasks) {
+      // A finished dispatch's row can outlive its agent identity; never erase a known agent.
+      const live = byTitleAgent.get(task.id)
+      if (live) task.agent = live
+    }
+    const gates: WfGate[] = asArray<Record<string, unknown>>(gateRows.gates).map((row) => {
+      const taskId = String(field(row, 'taskId', 'task_id') ?? '')
+      const rawResolution = field(row, 'resolution')
+      return {
+        id: String(field(row, 'id') ?? ''),
+        taskId,
+        taskTitle: tasks.find((t) => t.id === taskId)?.title ?? taskId,
+        question: String(field(row, 'question') ?? ''),
+        options: stringList(field(row, 'options')),
+        status: String(field(row, 'status') ?? 'pending') === 'resolved' ? 'resolved' : 'pending',
+        resolution: typeof rawResolution === 'string' && rawResolution !== '' ? rawResolution : null,
+        // on_skip знает только шаблон — движок хранит лишь question/options; берём из состояния рана
+        onSkip: autoGates[taskId]?.goto ? { goto: autoGates[taskId].goto as string } : null
+      }
+    })
+    const workersRaw = asArray<Record<string, unknown>>(workerRows.workers ?? workerRows.dispatches)
+    const workers: WfWorker[] = []
+    const unresolved = new Set<string>()
+    for (const row of workersRaw) {
+      const dispatchId = String(field(row, 'dispatchId', 'id') ?? '')
+      // verdict3 — третья редакция ключа: в первой вердикт без строки VERDICT молча
+      // дефолтился в approve; во вторую чтение по dispatchId без taskId затирало
+      // подтверждённое значение дефолтом. Смена ключа самовосстанавливает бейджи
+      // живых ранов (фоновый проход перечитает отчёты); 'none' = вердикт не
+      // определился — нейтральная точка, без повторных чтений.
+      const stored = await storageGet<'approve' | 'request-changes' | 'none'>(`verdict3.${dispatchId}`)
+      if (stored === 'none') unresolved.add(dispatchId)
+      workers.push({
+        dispatchId,
+        taskId: String(field(row, 'taskId') ?? '') || null,
+        taskTitle: tasks.find((t) => t.id === String(field(row, 'taskId') ?? ''))?.title ?? null,
+        state: String(field(row, 'state', 'status') ?? '?'),
+        verdict: stored && stored !== 'none' ? stored : null
+      })
+    }
+    // Свежезавершённая попытка без вердикта: один фоновый проход — прочитать отчёт и
+    // сохранить (write-through в readWorkerReport), затем панель увидит его в снимке.
+    for (const w of workers) {
+      if (w.state === 'succeeded' && w.verdict === null && !unresolved.has(w.dispatchId) && !verdictFilling.has(w.dispatchId)) {
+        verdictFilling.add(w.dispatchId)
+        void readWorkerReport(w.dispatchId, w.taskId)
+          .catch(() => undefined)
+          .finally(() => { verdictFilling.delete(w.dispatchId); wakeSoon() })
+      }
+    }
+    // Попытки шага — в порядке создания. worker-list отдаёт диспетчеры свежими первыми,
+    // а панель нумерует попытки по индексу: без сортировки реран становится «попыткой №1».
+    // Времени в строках CLI нет — берём created_at из orchestration.db (один запрос на ран);
+    // неизвестные id держат относительный порядок CLI (хвост сравнения).
+    try {
+      const db = `${homedir()}/Library/Application Support/orca/orchestration.db`
+      const out = await bridge.run(
+        `sqlite3 ${shellQuote(db)} "SELECT id, created_at FROM dispatch_contexts WHERE run_id = '${runId.replace(/'/g, '')}';"`
+      )
+      const createdAt = new Map<string, string>()
+      for (const line of out.split('\n')) {
+        const bar = line.indexOf('|')
+        if (bar > 0) createdAt.set(line.slice(0, bar).trim(), line.slice(bar + 1).trim())
+      }
+      if (createdAt.size > 0) {
+        const cliIndex = new Map(workers.map((w, i) => [w.dispatchId, i]))
+        workers.sort(
+          (a, b) =>
+            (createdAt.get(a.dispatchId) ?? '9999').localeCompare(createdAt.get(b.dispatchId) ?? '9999') ||
+            (cliIndex.get(a.dispatchId) ?? 0) - (cliIndex.get(b.dispatchId) ?? 0)
+        )
+      }
+    } catch {
+      // порядок останется как отдал CLI — попытки покажутся свежими первыми, но не сломается
+    }
+    const pilotState = await loadAuto(runId)
+    // Шаги-ревью юниты должны вердиктить: их успешная попытка без VERDICT — нейтральная
+    // точка, а не зелёная галочка. У остальных воркеров (планировщик, ресерчеры) успеха
+    // самого по себе достаточно — им галочка положена.
+    const reviewTasks = new Set(Object.keys(pilotState?.reviews ?? {}))
+    for (const task of tasks) if (reviewTasks.has(task.id)) task.expectsVerdict = true
+    const autoPilotOn = true // легаси-раны (driver=autopilot) ведутся всегда; новые — координатором
+    const pilot = pilotState
+      ? {
+          on: pilotState.driver === 'coordinator' ? true : autoPilotOn && !pilotState.stopped,
+          // stopped пишет только автопилот; у coordinator-рана это всегда мусор
+          // (например, от чужого окна ручного запуска) — не показываем
+          stopped: pilotState.driver === 'coordinator' ? null : pilotState.stopped ?? null,
+          actions: pilotState.actions,
+          driver: pilotState.driver ?? 'autopilot',
+          coordinatorTerminal: pilotState.coordinatorTerminal ?? null
+        }
+      : null
+    return { at, run, tasks: orderTasks(tasks), gates, workers, error: null, pilot }
+  }
+
+  function normalizeStatus(raw: string): WfTask['status'] {
+    if (raw === 'pending' || raw === 'blocked' || raw === 'succeeded' || raw === 'failed') return raw
+    if (raw === 'completed' || raw === 'done') return 'succeeded'
+    if (raw === 'dispatched' || raw === 'working') return 'dispatched'
+    return 'unknown'
+  }
+
+  /** Pipeline order: dependencies first, then what depends on them; stable for parallel steps. */
+  function orderTasks(tasks: WfTask[]): WfTask[] {
+    const byId = new Map(tasks.map((t) => [t.id, t]))
+    const emitted = new Set<string>()
+    const out: WfTask[] = []
+    let progress = true
+    while (out.length < tasks.length && progress) {
+      progress = false
+      for (const task of tasks) {
+        if (emitted.has(task.id)) continue
+        const ready = task.deps.every((dep) => !byId.has(dep) || emitted.has(dep))
+        if (ready) {
+          emitted.add(task.id)
+          out.push(task)
+          progress = true
+        }
+      }
+    }
+    // A cycle would loop forever above; keep whatever is left in input order.
+    for (const task of tasks) if (!emitted.has(task.id)) out.push(task)
+    return out
+  }
+
+  // ---- refresh + status bar --------------------------------------------------------------------
+
+  async function refresh(): Promise<void> {
+    if (refreshing || !everUsed) return
+    refreshing = true
+    try {
+      const storedRun = (await orca.storage.get('html.runId')) ?? (await orca.storage.get('state.selectedRunId'))
+      let runId = typeof storedRun === 'string' && storedRun !== '' ? storedRun : null
+      // Ран удалили, а html.runId ещё смотрит на него: не снапшотим труп и не затираем
+      // кэш пустотой — отвязываемся, панель перепривяжется к живому рану сессии.
+      if (runId) {
+        const known = await cli<{ runs?: unknown } | unknown[]>('orca orchestration run-list --limit 20 --json')
+        const rows: Record<string, unknown>[] = Array.isArray(known) ? (known as Record<string, unknown>[]) : asArray<Record<string, unknown>>(known.runs)
+        const alive = rows.some((row) => String(field(row, 'runId', 'id') ?? '') === runId)
+        if (!alive) {
+          await orca.storage.delete('html.runId').catch(() => undefined)
+          runId = null
+        }
+      }
+      let snap: WfSnapshot
+      try {
+        snap = await snapshot(runId)
+      } catch (error) {
+        snap = { at: Date.now(), run: null, tasks: [], gates: [], workers: [], error: message(error), pilot: null }
+      }
+      // `at` changes every snapshot; compare the payload so quiet runs stay quiet
+      // (otherwise panel and worker ping-pong state.changed forever).
+      const serialized = JSON.stringify({ ...snap, at: 0 })
+      if (serialized !== lastSnapshot && (runId !== null || snap.run !== null)) {
+        lastSnapshot = serialized
+        await orca.storage.set('state.snapshot', snap)
+        orca.panels.post('state.changed', {
+          at: snap.at,
+          pendingGates: snap.gates.filter((g) => g.status === 'pending').length,
+          readyTasks: snap.tasks.filter((t) => t.status === 'ready').length
+        })
+      }
+      await updateStatusBar(snap)
+      // Auto-pilot: drive the pipeline forward off the same snapshot.
+      if (runId) void autopilot(runId, snap).catch((error) => orca.log(`autopilot: ${message(error)}`))
+    } finally {
+      refreshing = false
+    }
+  }
+
+  // ---- auto-pilot ---------------------------------------------------------------------------------
+  // One-time description, then the pipeline runs itself: ready tasks start with their
+  // template agent/model, review verdicts drive on_reject loops, RUN: <id> requests start
+  // optional sub-steps. Gates stay the only human stops.
+
+  type AutoState = {
+    worktreeName: string
+    worktreePath?: string | null
+    repoPath: string | null
+    baseBranch: string | null
+    firstStarted: boolean
+    tasks: Record<string, { stepId: string; agent: string; model: string | null; effort: string | null; fallback: string[] }>
+    /** Agents already tried per task, the failover chain's position. */
+    triedAgents: Record<string, string[]>
+    /** Sub-step tasks -> their owning block task, for nested display. */
+    children: Record<string, string>
+    /** 'coordinator' — a live agent session drives this run; the code autopilot stays off. */
+    driver: 'coordinator' | 'autopilot' | null
+    /** The coordinator agent's terminal, when driver is 'coordinator'. */
+    coordinatorTerminal: string | null
+    reviews: Record<string, { devTaskId: string; devStepId: string; maxRounds: number; source: 'verdict' | 'failure' }>
+    optionals: Record<string, { parentTaskId: string; stepId: string }>
+    /** Задача, удерживаемая гейтом, → on_skip.goto её шага (для кнопки skip в панели). */
+    gates?: Record<string, { goto: string | null }>
+    verdicts: Record<string, 'approve' | 'request-changes'>
+    rounds: Record<string, number>
+    actions: number
+    stopped: string | null
+  }
+
+  async function saveAuto(runId: string, state: AutoState): Promise<void> {
+    await orca.storage.set(`auto.${runId}`, state)
+  }
+
+  async function loadAuto(runId: string): Promise<AutoState | null> {
+    const stored = await orca.storage.get(`auto.${runId}`)
+    return stored && typeof stored === 'object' ? (stored as AutoState) : null
+  }
+
+  let piloting = false
+  async function autopilot(runId: string, snap: WfSnapshot): Promise<void> {
+    const autopilotOn = await orca.settings.get('autoPilot')
+    if (autopilotOn === false || piloting) return
+    const state = await loadAuto(runId)
+    if (!state || state.stopped) return
+    if (state.driver === 'coordinator') return // a live agent session leads this run
+    piloting = true
+    try {
+      await driveAutopilot(runId, snap, state)
+    } finally {
+      piloting = false
+    }
+  }
+
+  async function driveAutopilot(runId: string, snap: WfSnapshot, state: NonNullable<Awaited<ReturnType<typeof loadAuto>>>): Promise<void> {
+    {
+    const byId = new Map(snap.tasks.map((t) => [t.id, t]))
+    let acted = false
+    const act = async (what: string, fn: () => Promise<unknown>): Promise<void> => {
+      if (acted) return
+      acted = true
+      state.actions += 1
+      orca.log(`autopilot[${runId}]: ${what}`)
+      try {
+        try {
+          await fn()
+        } catch (error) {
+          // The bridge terminal was recreated since the run began: rebind it as the run's
+          // coordinator and retry the mutation once.
+          if (!message(error).includes('consumer_fenced')) throw error
+          orca.log(`autopilot[${runId}]: перепривязка моста к рану (run-use)`)
+          await bridge.run(`orca orchestration run-use --id ${shellQuote(runId)} --json`)
+          await fn()
+        }
+      } catch (error) {
+        const text = message(error)
+        if (/task_not_startable/.test(text)) {
+          // Another driver (a panel view, a parallel tick) already started it: success.
+          await saveAuto(runId, state)
+          return
+        }
+        if (/selector_not_found/.test(text)) {
+          // The named worktree is missing (its creation was the attempt that failed earlier):
+          // transient — recreate the worktree on the next tick instead of stopping the run.
+          state.firstStarted = false
+          await saveAuto(runId, state)
+          return
+        }
+        state.stopped = `ошибка: ${text}`
+        await saveAuto(runId, state)
+        return
+      }
+      await saveAuto(runId, state)
+    }
+
+    // 1. Start ready tasks (the very first one creates the worktree).
+    for (const task of snap.tasks) {
+      if (acted) break
+      if (task.status !== 'ready') continue
+      const cfg = state.tasks[task.id]
+      if (!cfg) continue // not ours (manual task) — leave for the person
+      let worktree = `name:${state.worktreeName}`
+      if (!state.firstStarted) {
+        state.firstStarted = true
+        const repoFlag = state.repoPath ? ` --repo path:${shellQuote(state.repoPath)}` : ''
+        const baseFlag = state.baseBranch ? ` --base-branch ${shellQuote(state.baseBranch)}` : ''
+        await act(`старт ${cfg.stepId} (new worktree ${state.worktreeName})`, async () =>
+          bridge.run(
+            `orca orchestration worker-start --task ${shellQuote(task.id)} --worktree new-top-level${repoFlag}${baseFlag} --name ${shellQuote(
+              state.worktreeName
+            )} --agent ${shellQuote(cfg.agent)}${cfg.model ? ` --model ${shellQuote(cfg.model)}` : ''}${
+              cfg.model && cfg.effort ? ` --effort ${shellQuote(cfg.effort)}` : ''
+            } --json`,
+            90_000
+          )
+        )
+        if (acted) break
+      }
+      await act(`старт ${cfg.stepId} (в ${worktree})`, async () =>
+        bridge.run(
+          `orca orchestration worker-start --task ${shellQuote(task.id)} --worktree ${shellQuote(
+            `name:${state.worktreeName}`
+          )} --agent ${shellQuote(cfg.agent)}${cfg.model ? ` --model ${shellQuote(cfg.model)}` : ''}${
+            cfg.model && cfg.effort ? ` --effort ${shellQuote(cfg.effort)}` : ''
+          } --json`,
+          90_000
+        )
+      )
+    }
+    if (acted) return
+
+    // A finished task loses its dispatchId in the concise task list; the run's worker
+    // list still remembers it — verdicts and RUN: probes need that dispatch.
+    const dispatchOf = (taskId: string): string | null => {
+      const task = byId.get(taskId)
+      if (task?.dispatchId) return task.dispatchId
+      const row = snap.workers.find((w) => w.taskId === taskId)
+      return row?.dispatchId ?? null
+    }
+
+    // 2. Freshly succeeded review units: parse the verdict once, then act.
+    for (const task of snap.tasks) {
+      if (acted) break
+      if (task.status !== 'succeeded') continue
+      const review = state.reviews[task.id]
+      if (!review || state.verdicts[task.id]) continue
+      const reviewDispatch = dispatchOf(task.id)
+      if (!reviewDispatch) continue
+      const report = await readWorkerReport(reviewDispatch, task.id)
+      let verdict = parseVerdict(report)
+      if (!hasVerdictLine(report)) {
+        const fromInbox = await verdictFromInbox(task.id, reviewDispatch)
+        if (fromInbox) verdict = fromInbox
+      }
+      state.verdicts[task.id] = verdict
+      if (verdict === 'request-changes') {
+        const devTask = byId.get(review.devTaskId)
+        if (devTask && devTask.status !== 'succeeded') {
+          // Another rejecting check already sent the work back: fold into the same round —
+          // forward the remarks to the live dev dispatch; the re-check pass re-runs this
+          // check after the rework instead of burning a second round on it.
+          const cfg = state.tasks[task.id]
+          const devDispatch = dispatchOf(review.devTaskId)
+          if (devDispatch) {
+            await bridge
+              .run(
+                `orca orchestration send --to dispatch:${devDispatch} --subject "Замечания проверки ${cfg?.stepId ?? task.id}" --body ${shellQuote(
+                  extractRemarks(report)
+                )} --json`
+              )
+              .catch(() => undefined)
+          }
+          await saveAuto(runId, state)
+          continue
+        }
+        const round = (state.rounds[review.devTaskId] ?? 0) + 1
+        state.rounds[review.devTaskId] = round
+        if (round > review.maxRounds) {
+          state.stopped = `ревью отклонило работу ${review.maxRounds} раз — конвейер остановлен`
+          await saveAuto(runId, state)
+          return
+        }
+        const devCfg = state.tasks[review.devTaskId]
+        await act(`перезапуск ${review.devStepId} (раунд ${round}/${review.maxRounds})`, async () => {
+          delete state.verdicts[review.devTaskId]
+          const devDispatch = dispatchOf(review.devTaskId)
+          if (devDispatch) {
+            await bridge.run(
+              `orca orchestration send --to dispatch:${devDispatch} --subject "Замечания ревью (раунд ${round})" --body ${shellQuote(
+                extractRemarks(report)
+              )} --json`
+            )
+          }
+          return bridge.run(
+            `orca orchestration worker-start --task ${shellQuote(review.devTaskId)} --worktree ${shellQuote(
+              `name:${state.worktreeName}`
+            )} --agent ${shellQuote(devCfg?.agent ?? 'claude')} --json`,
+            90_000
+          )
+        })
+        if (acted) return
+        // Restart the reviewer right after the reworked dev task finishes: record the pair.
+        state.rounds[`__retry_review_${review.devTaskId}`] = 1
+        await saveAuto(runId, state)
+        return
+      }
+      // approve: nothing to do, the DAG continues on its own.
+      await saveAuto(runId, state)
+    }
+    if (acted) return
+
+    // 3. After a reworked dev task completes, re-run the checks that rejected it — the
+    //    reviewer of a parented step and the children of a check container alike (a stale
+    //    green must not wave the block through; a failed check gets its re-run here too).
+    //    One per tick; the mark clears once nothing is due.
+    for (const mark of Object.keys(state.rounds)) {
+      if (acted) break
+      if (!mark.startsWith('__retry_review_')) continue
+      const devTaskId = mark.slice('__retry_review_'.length)
+      const devTask = byId.get(devTaskId)
+      if (!devTask || devTask.status !== 'succeeded') continue
+      const statuses: Record<string, string> = {}
+      for (const [id, t] of byId) statuses[id] = t.status
+      const due = rechecksDue(state.reviews, statuses, state.verdicts, devTaskId)
+      if (due.length === 0) {
+        delete state.rounds[mark]
+        await saveAuto(runId, state)
+        continue
+      }
+      const taskId = due[0]
+      const cfg = state.tasks[taskId]
+      await act(`перепроверка после правок (${cfg?.stepId ?? taskId})`, async () => {
+        // The fresh report must re-enter loop 2 — drop the cached verdict of the old attempt.
+        delete state.verdicts[taskId]
+        return bridge.run(
+          `orca orchestration worker-start --task ${shellQuote(taskId)} --worktree ${shellQuote(
+            `name:${state.worktreeName}`
+          )} --agent ${shellQuote(cfg?.agent ?? 'claude')} --json`,
+          90_000
+        )
+      })
+    }
+    if (acted) return
+
+    // 4. Watched child failures (block on_reject): reject -> retry the goto task.
+    for (const [reviewTaskId, review] of Object.entries(state.reviews)) {
+      if (acted) break
+      if (review.source !== 'failure') continue
+      const childTask = byId.get(reviewTaskId)
+      if (childTask?.status !== 'failed' || state.verdicts[reviewTaskId]) continue
+      state.verdicts[reviewTaskId] = 'request-changes'
+      const round = (state.rounds[review.devTaskId] ?? 0) + 1
+      state.rounds[review.devTaskId] = round
+      if (round > review.maxRounds) {
+        state.stopped = `подшаг падал ${review.maxRounds} раз — конвейер остановлен`
+        await saveAuto(runId, state)
+        return
+      }
+      const devCfg = state.tasks[review.devTaskId]
+      await act(`подшаг упал — перезапуск ${review.devStepId} (${round}/${review.maxRounds})`, async () => {
+        delete state.verdicts[review.devTaskId]
+        return bridge.run(
+          `orca orchestration worker-start --task ${shellQuote(review.devTaskId)} --worktree ${shellQuote(
+            `name:${state.worktreeName}`
+          )} --agent ${shellQuote(devCfg?.agent ?? 'claude')} --json`,
+          90_000
+        )
+      })
+      if (acted) return
+      // The failed check re-runs after the rework (loop 3), not by failover alone.
+      state.rounds[`__retry_review_${review.devTaskId}`] = 1
+      await saveAuto(runId, state)
+      return
+    }
+    if (acted) return
+
+    // 5. A failed task with an unused fallback agent: restart it on the next one.
+    for (const task of snap.tasks) {
+      if (acted) break
+      if (task.status !== 'failed') continue
+      const cfg = state.tasks[task.id]
+      if (!cfg) continue
+      state.triedAgents ??= {}
+      const tried = state.triedAgents[task.id] ?? [cfg.agent]
+      const chain = [cfg.agent, ...(cfg.fallback ?? [])]
+      const next = chain.find((a) => a && !tried.includes(a))
+      if (!next) continue // chain exhausted — the failure stays for the person to see
+      tried.push(next)
+      state.triedAgents[task.id] = tried
+      await act(`шаг ${cfg.stepId} упал на ${tried[tried.length - 2]} — фейловер на ${next}`, async () => {
+        // The failover attempt gets a clean verdict slot: its fresh report must re-enter loop 2.
+        delete state.verdicts[task.id]
+        return bridge.run(
+          `orca orchestration worker-start --task ${shellQuote(task.id)} --worktree ${shellQuote(
+            `name:${state.worktreeName}`
+          )} --agent ${shellQuote(next)}${cfg.model ? ` --model ${shellQuote(cfg.model)}` : ''}${
+            cfg.model && cfg.effort ? ` --effort ${shellQuote(cfg.effort)}` : ''
+          } --json`,
+          90_000
+        )
+      })
+    }
+    if (acted) return
+
+    // 6. RUN: <sub-step-id> requests in succeeded parent reports start optional sub-steps.
+    for (const [optionalTaskId, link] of Object.entries(state.optionals)) {
+      if (acted) break
+      if (byId.get(optionalTaskId)?.status && byId.get(optionalTaskId)?.status !== 'pending') continue
+      if (state.rounds[`__opt_started_${optionalTaskId}`]) continue
+      const parent = byId.get(link.parentTaskId)
+      if (!parent || parent.status !== 'succeeded') continue
+      const parentDispatch = dispatchOf(link.parentTaskId)
+      if (!parentDispatch) continue
+      const report = await readWorkerReport(parentDispatch, link.parentTaskId)
+      const wants = new RegExp(`RUN:\\s*${link.stepId}\\b`).test(report)
+      if (!wants) continue
+      state.rounds[`__opt_started_${optionalTaskId}`] = 1
+      const cfg = state.tasks[optionalTaskId]
+      await act(`опциональный подшаг ${link.stepId} по запросу из отчёта`, async () =>
+        bridge.run(
+          `orca orchestration worker-start --task ${shellQuote(optionalTaskId)} --worktree ${shellQuote(
+            `name:${state.worktreeName}`
+          )} --agent ${shellQuote(cfg?.agent ?? 'claude')} --json`,
+          90_000
+        )
+      )
+    }
+    void runId
+    }
+  }
+
+  /** Bounded worker report text: the assistant's spoken text from the dispatch transcript
+   *  (worker-read answers {transcript:{messages:[{role,blocks:[{type,text}]}]}}); the old
+   *  flat rows[] shape stays as a fallback. */
+  async function readWorkerReport(dispatchId: string, taskId?: string | null): Promise<string> {
+    try {
+      const out = await bridge.run(
+        `orca orchestration worker-read --dispatch ${shellQuote(dispatchId)} --limit 200 --json`,
+        15_000
+      )
+      const parsed = JSON.parse(extractJson(out)) as {
+        result?: {
+          rows?: Array<{ text?: string }>
+          transcript?: { messages?: Array<{ role?: string; blocks?: Array<{ type?: string; text?: string }> }> }
+        }
+      }
+      const spoken = (parsed.result?.transcript?.messages ?? [])
+        .filter((m) => m.role === 'assistant')
+        .flatMap((m) => (m.blocks ?? []).filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => b.text as string))
+        .join('\n\n')
+      if (spoken.trim() !== '') {
+        // Вердикт попытки парсится один раз и хранится; панель не перечитывает отчёт.
+        // Пишем только УВЕРЕННОЕ значение: явная строка в теле, иначе сабджект done-сообщения
+        // (ревьюеры иногда оставляют вердикт только там). Ничего не нашли — сентинел 'none':
+        // бейдж покажет нейтральную точку, а не врущий зелёный; движок дефолтит approve сам.
+        // taskId === undefined (чтение по одному dispatchId) — вообще не пишем: нечем
+        // подтвердить вердикт, перезапись затёрла бы уже сохранённый.
+        if (taskId !== undefined) {
+          let verdict: 'approve' | 'request-changes' | 'none'
+          if (hasVerdictLine(spoken)) verdict = parseVerdict(spoken)
+          else if (taskId) {
+            const fromInbox = await verdictFromInbox(taskId, dispatchId)
+            verdict = fromInbox ?? 'none'
+          } else verdict = 'none'
+          void orca.storage.set(`verdict3.${dispatchId}`, verdict).catch(() => undefined)
+        }
+        return spoken.slice(-8000)
+      }
+      return (parsed.result?.rows ?? []).map((r) => r.text ?? '').join('\n')
+    } catch {
+      return ''
+    }
+  }
+
+  /** The coordinator agent's brief: the objective, the whole flow and the ground rules. */
+  function coordinatorBrief(
+    runId: string,
+    template: WfTemplate,
+    objective: string,
+    worktreeName: string,
+    projectPath: string | null,
+    context: string | null = null
+  ): string {
+    const flow = template.steps
+      .map((step, i) => {
+        const who = step.specialist
+          ? `воркер ${step.specialist}`
+          : step.agent
+            ? `агент ${step.agent}`
+            : (step.sub?.length ?? 0) > 0
+              ? 'контейнер проверок (своего воркера нет)'
+              : 'барьер'
+        const extra = [
+          step.agent ? `агент-алиас для worker-start: ${step.agent}` : null,
+          step.model ? `модель ${step.model}` : null,
+          step.model && step.effort ? `effort ${step.effort}` : null,
+          step.swarm?.enabled
+            ? `РОЙ (параллельные инстансы воркера шага, до ${step.swarm.limit ?? 'скольких потребуется'}): задачу шага НЕ запускай как единственную. Раздели работу по плану на НЕЗАВИСИМЫЕ части по разным файлам/модулям (пересекаются — делай эти части последовательно). На каждую часть: task-create --spec '<СПЕКА ЗАДАЧИ ШАГА ДОСЛОВНО (узнай её: orca orchestration dispatch-show --task <task шага> — поле spec; это текст карточки воркера: роль, границы, верификация) + в конце допиши раздел «ЧАСТЬ РАБОТЫ: <конкретика части>»>' --task-title "<шаг>#k <часть>" --deps <deps шага> --parent <task шага>; затем стартуй ВСЕ части сразу (worker-start --task каждой, --worktree name:${worktreeName}) — это разные задачи, движок исполняет их одновременно. Собери отчёты всех частей (worker-read), после завершения ВСЕХ закрой задачу шага: task-update --id <task шага> --status completed --result <сводка по частям>. Часть одна — обычный запуск задачи шага.`
+            : null,
+          (step.fallback ?? []).length > 0 ? `fallback: ${step.fallback.join(' → ')}` : null,
+          step.gate
+            ? `ГЕЙТ ПОСЛЕ этого шага (подтверждает его результат): ${step.gate.question} — стоп для человека, ответ двигает флоу дальше${
+                step.gate.options.includes('skip')
+                  ? `; вариант skip = человек пропускает следующий шаг${step.onSkip ? ` и продолжает с шага ${step.onSkip.goto} (всё между — тоже пропускается)` : ''}`
+                  : ''
+              }`
+            : null,
+          step.onReject ? `on_reject → ${step.onReject.goto} (≤${step.onReject.maxRounds})` : null,
+          step.onSkip ? `on_skip → ${step.onSkip.goto}` : null
+        ].filter(Boolean)
+        const phaseText = (phase: string | undefined, optional: boolean, stepId: string, hasWorker: boolean): string => {
+          const p = phase ?? (optional ? 'after_end' : 'before_end')
+          if (!hasWorker) {
+            // Контейнер проверок: фазы отсчитываются не от воркера, а от соседей по блоку.
+            if (optional) return ' (optional: реши сам по сути диффа; не нужен — пропусти и не жди)'
+            return p === 'after_end'
+              ? ` (добивочная проверка блока «${stepId}»: стартуй после основных проверок, ход конвейера не держит)`
+              : ` (проверка блока «${stepId}»: стартуй по готовности вместе с соседями; итог блока — отчёты всех запущенных проверок)`
+          }
+          if (optional) {
+            return ` (optional, ${p === 'before_start' ? `ДО старта воркера шага «${stepId}»` : p === 'parallel' ? `ПАРАЛЛЕЛЬНО воркеру шага «${stepId}»` : p === 'before_end' ? `после РАБОТЫ воркера «${stepId}», до потребления его отчёта` : `ПОСЛЕ отчёта шага «${stepId}»`}: реши сам по сути задачи; не нужен — пропусти)`
+          }
+          return p === 'before_start' ? ` (готовит шаг «${stepId}»: проходит ДО старта его воркера, шаг ждёт его)`
+            : p === 'parallel' ? ` (ПАРАЛЛЕЛЬНО воркеру шага «${stepId}», не с соседними: стартуй их одновременно, когда зависимости позволяют; итог шага — ОБА отчёта; request-changes в любом — цикл доработки)`
+              : p === 'before_end' ? ` (ПОСЛЕ работы воркера «${stepId}», ДО потребления его отчёта: сначала воркер завершает работу, затем этот подшаг проверяет/дополняет, и только потом считай отчёт шага финальным и иди дальше)`
+                : ` (после отчёта шага «${stepId}»: стартуй по RUN: из отчёта или сам)`
+        }
+        const subs = (step.sub ?? []).map((c) => {
+          const cMeta = [
+            c.agent ? `агент ${c.agent}` : null,
+            c.model ? `модель ${c.model}` : null,
+            c.model && c.effort ? `effort ${c.effort}` : null,
+            (c.fallback ?? []).length > 0 ? `fallback: ${(c.fallback ?? []).join(' → ')}` : null
+          ].filter(Boolean)
+          const cSpec = cMeta.length > 0 ? ` [${cMeta.join(', ')}]` : ''
+          return `      • ${c.id} — ${c.specialist ?? c.agent}${cSpec}${phaseText(c.phase, c.optional === true, step.id, Boolean(step.specialist || step.agent))}`
+        })
+        return `${i + 1}. ${step.id} (${who}${extra.length > 0 ? '; ' + extra.join('; ') : ''})` + (subs.length > 0 ? '\n' + subs.join('\n') : '')
+      })
+      .join('\n')
+    const trimmed = objective.trim()
+    const kickoff = [
+      trimmed === ''
+        ? 'Заголовок от человека: не задан.'
+        : `Заголовок от человека (не постановка, только имя задачи): «${trimmed}».`,
+      'ТВОЙ ПЕРВЫЙ ХОД — ВСЕГДА уточнение, даже при полном заголовке. Одним сообщением в этом чате:',
+      '1) перескажи своё понимание (цель, описание);',
+      '2) задай вопросы по пробелам: что именно делаем, зачем/для кого, границы (что НЕ делаем), критерии готовности;',
+      '3) предложи план первого шага.',
+      'Если всё очевидно из заголовка — всё равно перескажи понимание и спроси подтверждения одним сообщением; после «да»/уточнений веди флоу.'
+    ].join('\n')
+    return [
+      `Ты координатор рана ${runId}.`,
+      kickoff,
+      'ПОЛНОЕ описание задачи (из затравки + интервью) пересылай планировщику при старте: сразу после worker-start отправь его в его диспетчер — orca orchestration send --to dispatch:<dispatch_id> --body <полное описание> --json. Воркеры получают затравку в своей задаче; полный текст идёт от тебя.',
+      'Бриф сохранён в .orca/coordinator-brief.md ворктри рана — потерял контекст, перечитай его.',
+      `Репозиторий: ${projectPath ?? 'см. воркспейс'}. Ворктри воркеров: name:${worktreeName}.`,
+      ...(context && context.trim() !== ''
+        ? [`КОНТЕКСТ ОТ ПРЕДЫДУЩЕЙ РАБОТЫ (передал человек): ${context.trim()}. Первым делом прочитай перечисленные артефакты (отчёты, план, openspec-изменение, файлы) и используй их факты как данность; то, что в них зафиксировано, не переспрашивай — уточняй только пробелы, которых там нет.`]
+        : []),
+      '',
+      'Флоу (веди строго по порядку):',
+      flow,
+      '',
+      'Действия:',
+      `1. Немедленно: orca orchestration run-use --id ${runId} --json`,
+      `2. orca orchestration task-list --run ${runId} --json — стартуй готовые шаги (worker-start --task <id> --worktree name:${worktreeName} --agent <agent> [--model <model>] [--effort <effort>] --json — ОБЯЗАТЕЛЬНО передавай --model и --effort, если они указаны у шага/подшага). Если у шага указан fallback (например «antigravity:claude-opus-5-5» или «codex») и основная попытка упала с ошибкой/квотой — перезапусти шаг на fallback (формат agent:model → --agent <agent> --model <model> --effort high). Подшаг (строка «•») принадлежит своему шагу — его фаза отсчитывается от ЭТОГО шага, не от соседних. Получил task_not_startable — значит рано: зависимости не закрыты, вернись позже. Не перетасовывай порядок сам.`,
+      '3. Отчёты завершившихся — worker-read; строка VERDICT: approve | request-changes в отчёте ревью управляет циклами доработки. Цикл доработки = ПЕРЕЗАПУСК целевого шага: task-update --id <task> --status pending, затем worker-start заново (замечания ревью передай в --prompt-файле или сообщением в диспетчер). СВОИ задачи (task-create) НЕ создавай — раунды считает движок, всё нужное уже в задачах шаблона.',
+      '3a. Контейнер проверок (шаг без воркера): итог блока — отчёты всех запущенных проверок. request-changes или падение ЛЮБОЙ запущенной проверки = блок реджектнут: перезапусти on_reject-цель блока, собрав замечания ВСЕХ отклонивших проверок в один раунд (не по одному на проверку); после доработки перезапусти только отклонившие/падавшие проверки — одобрившие не дублируй.',
+      '3b. task-create разрешён ТОЛЬКО в двух случаях: (1) рой-части шага с РОЙ (рецепт выше); (2) RUN-подшаги, которые воркер явно запросил строками «RUN: …» в отчёте. ВСЁ остальное — перезапуск существующей задачи: task-update --id <task> --status pending, затем worker-start (замечания передай сообщением в диспетчер). Под запретом в частности: повтор проверки, доработка после ревью, упавшие тесты, fixup, «dev followup», доводка перед коммитом, «ещё чуть-чуть» — для каждой такой работы в шаблоне ЕСТЬ шаг, используй его. Лишняя задача выпадает из шаблона, уезжает в конец плана, теряет вердикт-историю и захламляет план. Сомневаешься, создавать ли задачу — значит НЕ создавать: ищи шаг шаблона.',
+      '4. Вопросы воркеров — orchestration check; отвечай reply, решай сам всё, что решаемо.',
+      '4a. optional-подшаги — условные: если тип задачи явно не требует (например, нет бэкенда — не запускай бэкенд-проверку), пропускай их и не жди.',
+      'Факты и контекст (главная твоя работа между шагами):',
+      '• Отчёт каждого шага — источник фактов для следующих. Прочитал отчёт — вынь из него фактический блок (пути, версии, решения, замечания) и пересылай следующему воркеру при старте: разработчику — план + замечания ревью + факты ресёрча; ревьюеру — артефакт + факты, влияющие на проверку.',
+      '• Запуская подшаг по RUN: из отчёта родителя — передай ему ТОЧНЫЙ список вопросов/фактов, которые родитель просил собрать (скопируй их из отчёта, не пересказывай).',
+      '• Результат подшага верни родителю дословно в этом же ключе: воркер.wait — не жди; worker-read отчёт подшага и приложи его факты к следующему раунду родителя.',
+      '• Ничего не додумывай за воркеров: пересылай факты как есть, свои выводы помечай отдельно.',
+      '5. Не можешь решить — напиши человеку в этот чат (суть, варианты, рекомендация) и заверши ход.',
+      `6. Гейт из флоу — стоп для человека, но НЕ засыпай на нём: задай вопрос в этот чат и ОСТАВАЙСЯ В ХОДЕ, опрашивая orca orchestration gate-list --run ${runId} --json каждые ~20 секунд (sleep 20). Человек ответит в чате или закроет гейт кнопкой в панели — оба пути меняют статус в gate-list; решение из панели приходит и в ящик (orchestration check). Гейт закрыт → продолжай флоу сразу же. ~10 минут тишины → заверши ход с резюме «жду ответа по гейту» и продолжи после сообщения человека.`,
+      '6a. Гейт решён как skip (в ящике — «Гейт решён из панели: skip»): перечисленные в сообщении шаги человек пропустил — их задачи закрыты с пометкой ПРОПУЩЕН. НЕ запускай их и не создавай взамен новые; продолжай флоу с шага, названного в сообщении (on_skip из брифа), как будто пропущенные шаги выполнены.',
+      '7. Итог: когда последний шаг завершён, собери сводку по флою и закончи.'
+    ].join('\n')
+  }
+
+  /** `VERDICT: approve|request-changes` in the report tail; default approve on failure to say.
+   *  The LAST match wins: reports sometimes echo the protocol text («…одна из: VERDICT: approve
+   *  VERDICT: request-changes») before the real verdict line — the first match would green
+   *  a rejected review. */
+  function parseVerdict(report: string): 'approve' | 'request-changes' {
+    const matches = [...report.slice(-4000).matchAll(/VERDICT:\s*(approve|request-changes)/gi)]
+    const match = matches[matches.length - 1]
+    return match && match[1].toLowerCase() === 'request-changes' ? 'request-changes' : 'approve'
+  }
+
+  /** True when the report says the verdict explicitly (not the approve default). */
+  function hasVerdictLine(report: string): boolean {
+    return /VERDICT:\s*(approve|request-changes)/i.test(report.slice(-4000))
+  }
+
+  function parseJsonSafe<T>(text: string): T | null {
+    try {
+      return JSON.parse(text) as T
+    } catch {
+      return null
+    }
+  }
+
+  /** Reviewers sometimes put the verdict only in their done-message subject; the run inbox
+   *  keeps it. One extra bridge call, only when the report is silent. */
+  /** Вердикт попытки из её done-сообщения. Скоуп — ДИСПЕТЧЕР, не задача: у задачи
+   *  бывает несколько попыток, и task-скоупинг брал свежий worker_done рерана для
+   *  старой попытки (раскрыл попытку №1 — её вердикт «поправился» на чужой approve).
+   *  Старые сообщения без payload.dispatchId сверяются по taskId. */
+  async function verdictFromInbox(taskId: string, dispatchId?: string): Promise<'approve' | 'request-changes' | null> {
+    try {
+      const raw = await bridge.run('orca orchestration inbox --json')
+      const parsed = parseJsonSafe<{ result?: { messages?: Array<{ type?: string; subject?: string; payload?: { taskId?: string; dispatchId?: string } }> } }>(raw)
+      const read = (m: { subject?: string }): 'approve' | 'request-changes' | null =>
+        /request-changes/i.test(m.subject ?? '') ? 'request-changes'
+          : /\bapprove\b/i.test(m.subject ?? '') ? 'approve'
+          : null
+      const done = (parsed?.result?.messages ?? []).filter((m) => m.type === 'worker_done')
+      // первый проход — строго по диспетчеру попытки; старые сообщения без
+      // payload.dispatchId — второй проход по taskId (может взять чужой реран,
+      // но лучше так, чем терять вердикт совсем)
+      if (dispatchId) {
+        const hit = done.find((m) => (m.payload ?? {}).dispatchId === dispatchId)
+        const v = hit ? read(hit) : null
+        if (v) return v
+      }
+      const legacy = done.find((m) => (m.payload ?? {}).taskId === taskId)
+      return legacy ? read(legacy) : null
+    } catch {
+      return null
+    }
+  }
+
+  function extractRemarks(report: string): string {
+    const idx = report.lastIndexOf('VERDICT:')
+    const remarks = idx >= 0 ? report.slice(Math.max(0, idx - 3000), idx) : report.slice(-3000)
+    return remarks.trim().slice(0, 2500) || 'См. полный отчёт ревьюера.'
+  }
+
+  async function updateStatusBar(snap: WfSnapshot): Promise<void> {
+    const pendingGates = snap.gates.filter((g) => g.status === 'pending').length
+    const ready = snap.tasks.filter((t) => t.status === 'ready').length
+    const text = snap.error ? 'WF: ошибка' : pendingGates > 0 ? `WF: ⏳ ${pendingGates} гейт(ов)` : ready > 0 ? `WF: ▶ ${ready}` : 'WF: ок'
+    await orca.host.call('statusBar.update', {
+      id: 'wf-status',
+      text,
+      tone: pendingGates > 0 ? 'warning' : snap.error ? 'danger' : 'neutral',
+      tooltip: snap.error ?? (snap.run ? snap.run.objective : 'Workflow View')
+    })
+  }
+
+  // The refresh loop reads the interval setting every cycle, so Settings changes apply at once.
+  let stopped = false
+  let wakeTimer: ReturnType<typeof setTimeout> | null = null
+  const wakeSoon = (): void => {
+    if (wakeTimer) clearTimeout(wakeTimer)
+    wakeTimer = setTimeout(() => {
+      wakeTimer = null
+      void refresh()
+    }, 1_000)
+  }
+  const verdictFilling = new Set<string>()
+  const eventsSub = orca.events.on('agent.status.changed', wakeSoon)
+  // The bridge is pinned to the project's own workspace, so focus changes do not touch it —
+  // only the project cache goes stale.
+  const workspaceSub = orca.events.on('workspace.changed', () => {
+    projectCache = null // focus moved: re-detect the project on the next ask
+    wakeSoon()
+  })
+  const loop = async (): Promise<void> => {
+    while (!stopped) {
+      const storedMs = await orca.settings.get('refreshMs')
+      const ms = clampRefresh(storedMs)
+      await new Promise((resolve) => setTimeout(resolve, ms))
+      if (stopped) break
+      await refresh()
+    }
+  }
+  void loop()
+  stopTimer = () => {
+    stopped = true
+    if (wakeTimer) clearTimeout(wakeTimer)
+    eventsSub.dispose()
+    workspaceSub.dispose()
+  }
+
+  // ---- templates ---------------------------------------------------------------------------------
+
+  async function libraryDir(): Promise<string> {
+    // A local path expansion, no bridge round-trip: reading the library must not depend
+    // on any workspace's focus.
+    const stored = await orca.settings.get('libraryDir')
+    const raw = typeof stored === 'string' && stored.trim() !== '' ? stored.trim() : DEFAULT_LIBRARY
+    return expandHome(raw)
+  }
+
+  async function workflowsDir(source: 'library' | 'project', projectPath: string | null): Promise<string> {
+    if (source === 'library') return libraryDir()
+    if (!projectPath) throw new BridgeError('project-источник требует projectPath', 'no_terminal')
+    return `${projectPath.replace(/\/+$/, '')}/.orca/workflows`
+  }
+
+  /** Reads many files in one bridge command; answers path -> content. Base64 keeps the
+   *  payload immune to the terminal's line wrapping. */
+  async function readFiles(dir: string, files: string[]): Promise<Record<string, string>> {
+    const out: Record<string, string> = {}
+    if (files.length === 0) return out
+    const parts = files.map((f) => `echo __FILE__${f}; base64 < ${shellQuote(`${dir}/${f}`)} || true`)
+    const output = await bridge.run(parts.join('; '))
+    let current: string | null = null
+    const chunks: string[] = []
+    for (const line of output.split('\n')) {
+      if (line.startsWith('__FILE__')) {
+        if (current) out[current] = fromBase64(chunks.join(''))
+        current = line.slice('__FILE__'.length).trim()
+        chunks.length = 0
+      } else if (current) {
+        chunks.push(line.trim())
+      }
+    }
+    if (current) out[current] = fromBase64(chunks.join(''))
+    return out
+  }
+
+  async function listTemplates(source: 'library' | 'project', projectPath: string | null): Promise<WfTemplate[]> {
+    everUsed = true
+    const dir = await workflowsDir(source, projectPath)
+    // One bridge command does the whole listing: marker + base64 per yaml file, so a directory
+    // of templates costs a single terminal round-trip instead of one per file.
+    const listing = await bridge.run(
+      `for f in ${shellPath(dir)}/*.yaml; do [ -f "$f" ] || continue; echo "__WF_LS__\${f##*/}"; base64 < "$f"; echo __WF_LE__; done`
+    )
+    const files: Record<string, string> = {}
+    let current: string | null = null
+    const chunks: string[] = []
+    for (const line of listing.split('\n')) {
+      if (line.startsWith('__WF_LS__')) {
+        if (current) files[current] = fromBase64(chunks.join(''))
+        current = line.slice('__WF_LS__'.length).trim()
+        chunks.length = 0
+      } else if (line.trim() === '__WF_LE__') {
+        if (current) files[current] = fromBase64(chunks.join(''))
+        current = null
+        chunks.length = 0
+      } else if (current !== null) {
+        chunks.push(line.trim())
+      }
+    }
+    if (current) files[current] = fromBase64(chunks.join(''))
+    const yamlFiles = Object.keys(files)
+    if (yamlFiles.length === 0) return []
+    const templates: WfTemplate[] = []
+    const specFiles: Record<string, string | null> = {}
+    for (const file of yamlFiles) {
+      const fallbackId = file.replace(/\.workflow\.yaml$|\.yaml$/, '')
+      try {
+        const parsed = parseTemplate(file, parseYaml(files[file] ?? ''))
+        templates.push({
+          id: parsed.id,
+          title: parsed.title,
+          source,
+          sourcePath: dir,
+          file,
+          steps: parsed.steps,
+          error: null,
+          missingWorkers: []
+        })
+        for (const step of parsed.steps) if (parsed.specFiles[step.id]) specFiles[parsed.specFiles[step.id] as string] = null
+      } catch (error) {
+        templates.push({
+          id: fallbackId,
+          title: fallbackId,
+          source,
+          sourcePath: dir,
+          file,
+          steps: [],
+          error: message(error),
+          missingWorkers: []
+        })
+      }
+    }
+    // Resolve worker cards into steps (agents, models, failover chains) for the preview,
+    // and surface steps whose worker has no card.
+    const specialists = await loadSpecialists(source === 'project' ? projectPath : null)
+    for (const template of templates) {
+      if (template.error) continue
+      const resolved = resolveSteps(template, specialists, {})
+      template.steps = resolved
+      const known = new Set(specialists.map((sp) => sp.slug))
+      const missing = [...resolved, ...resolved.flatMap((st) => st.sub ?? [])]
+        .filter((st) => st.specialist && !known.has(st.specialist) && !st.agent)
+        .map((st) => st.specialist as string)
+      template.missingWorkers = [...new Set(missing)]
+    }
+    // Resolve specFile contents in one more round-trip when any template uses them.
+    const specDirs = Object.keys(specFiles)
+    if (specDirs.length === 0) return templates
+    const specs = await readFiles(dir, specDirs)
+    for (const template of templates) {
+      if (template.error) continue
+      template.steps = template.steps.map((step) => {
+        const rel = specFilesFor(template, step)
+        return rel ? { ...step, spec: specs[rel] ?? step.spec } : step
+      })
+    }
+    return templates
+  }
+
+  /** The spec path a step declares (re-parsed from the file we already read; cheap). */
+  function specFilesFor(template: WfTemplate, step: WfStep): string | null {
+    void template
+    return step.specFile
+  }
+
+  // ---- specialists (aip-style) -----------------------------------------------------------------
+
+  /** Loads `<repo>/.orca/specialists/*.yaml` and the library's `specialists/` in one batch. */
+  async function loadSpecialists(projectPath: string | null, onlyProject = false): Promise<WfSpecialist[]> {
+    const root = projectPath ? projectPath.replace(/\/+$/, '') : null
+    const dirs: Array<string> = []
+    if (root) dirs.push(`${root}/.orca/workers`)
+    if (!onlyProject) {
+      const lib = (await libraryDir()).replace(/\/workflows$/, '')
+      dirs.push(`${lib}/workers`)
+    }
+    const out: WfSpecialist[] = []
+    // Cross-directory dedup: seenSlugs lives OUTSIDE the dir loop — the project's cards win
+    // over the library demos (dirs order), earlier sort order wins within one tree. A Map
+    // built from the list keeps the LAST duplicate, so without this the library's demo card
+    // silently overwrote the project card for every colliding slug (empty spec -> task-create
+    // dies mid-instantiate).
+    const seenSlugs = new Set<string>()
+    for (const dir of dirs) {
+      let listing = ''
+      try {
+        listing = await bridge.run(
+          `cd ${shellPath(dir)} 2>/dev/null && find . -type f -name '*.yaml' | sort | while read -r f; do echo "__WF_LS__$f"; base64 < "$f"; echo __WF_LE__; done; true`
+        )
+      } catch (error) {
+        // A missing directory answers empty (the `cd … 2>/dev/null &&` guard); anything
+        // else is an infrastructure failure — propagate it instead of pretending the
+        // project has no worker cards (which would fake missingWorkers on every step).
+        if (error instanceof BridgeError) throw error
+        continue
+      }
+      let current: string | null = null
+      const chunks: string[] = []
+      const flush = (): void => {
+        if (current) {
+              // Nested layout: `plan/code-researcher.yaml` answers both to `code-researcher`
+              // (flat name) and `plan/code-researcher`.
+              const rel = current.replace(/^\.\//, '').replace(/\.yaml$/, '')
+              const slug = rel.includes('/') ? rel.slice(rel.lastIndexOf('/') + 1) : rel
+              if (seenSlugs.has(slug)) return // an earlier entry with the same name wins
+              seenSlugs.add(slug)
+              seenSlugs.add(rel)
+              try {
+                const raw = parseYaml(fromBase64(chunks.join(''))) as { [k: string]: unknown }
+                out.push({
+                  slug,
+                  agent: String(raw.agent ?? 'claude'),
+                  model: typeof raw.model === 'string' ? raw.model : null,
+                  effort: typeof raw.effort === 'string' ? raw.effort : null,
+                  swarm: {
+                    enabled: (raw as { swarm?: { enable?: unknown } }).swarm?.enable === true,
+                    limit: typeof (raw as { swarm?: { limit?: unknown } }).swarm?.limit === 'number' && ((raw as { swarm?: { limit?: number } }).swarm?.limit as number) > 0
+                      ? Math.floor((raw as { swarm?: { limit?: number } }).swarm?.limit as number)
+                      : null
+                  },
+                  fallback: Array.isArray(raw.fallback) ? raw.fallback.map(String) : typeof raw.fallback === 'string' && raw.fallback !== '' ? [String(raw.fallback)] : [],
+                  // `prompt:` is the card key; `spec:` is the legacy spelling still used by
+                  // the shipped demo cards and older projects — read both.
+                  spec: typeof raw.prompt === 'string' ? raw.prompt : typeof raw.spec === 'string' && raw.spec !== '' ? raw.spec : null,
+                  error: null
+                })
+          } catch (error) {
+            out.push({ slug, agent: 'claude', model: null, effort: null, swarm: { enabled: false, limit: null }, fallback: [], spec: null, error: message(error) })
+          }
+        }
+      }
+      for (const line of listing.split('\n')) {
+        if (line.startsWith('__WF_LS__')) {
+          flush()
+          current = line.slice('__WF_LS__'.length).trim()
+          chunks.length = 0
+        } else if (line.trim() === '__WF_LE__') {
+          flush()
+          current = null
+          chunks.length = 0
+        } else if (current !== null) {
+          chunks.push(line.trim())
+        }
+      }
+      flush()
+    }
+    return out
+  }
+
+  /** Resolves `specialist:` references into agent/model/spec, in steps and sub-children. */
+  function resolveSteps(template: WfTemplate, specialists: WfSpecialist[], specs: Record<string, string>): WfStep[] {
+    const bySlug = new Map(specialists.map((s) => [s.slug, s]))
+    const resolveUnit = (
+      specialist: string | null,
+      agent: string | null,
+      model: string | null,
+      effort: string | null,
+      fallback: string[],
+      spec: string | null,
+      specFile: string | null
+    ): { agent: string | null; model: string | null; effort: string | null; fallback: string[]; spec: string | null } => {
+      const specOverride = specFile ? (specs[specFile] ?? spec) : spec
+      if (!specialist) return { agent, model, effort: model ? effort : null, fallback, swarm: { enabled: false, limit: null }, spec: specOverride ?? spec }
+      const sp = bySlug.get(specialist)
+      if (!sp) return { agent, model, effort: model ? effort : null, fallback, swarm: { enabled: false, limit: null }, spec: specOverride ?? spec }
+      const finalModel = model ?? sp.model
+      return {
+        agent: agent ?? sp.agent,
+        model: finalModel,
+        effort: finalModel ? (effort ?? sp.effort) : null,
+        fallback: fallback.length > 0 ? fallback : sp.fallback,
+        swarm: sp.swarm,
+        spec: specOverride ?? sp.spec
+      }
+    }
+    return template.steps.map((step) => {
+      const own = resolveUnit(step.specialist, step.agent, step.model, step.effort, step.fallback ?? [], step.spec, step.specFile)
+      const sub = (step.sub ?? []).map((child) => ({
+        ...child,
+        ...resolveUnit(child.specialist, child.agent, child.model, child.effort, child.fallback ?? [], child.spec, child.specFile)
+      }))
+      return { ...step, ...own, sub }
+    })
+  }
+
+  // ---- instantiate ---------------------------------------------------------------------------------
+
+  let stepsById = new Map<string, WfStep>()
+
+  async function loadTemplate(
+    source: 'library' | 'project',
+    projectPath: string | null,
+    templateId: string
+  ): Promise<WfTemplate> {
+    const templates = await listTemplates(source, projectPath)
+    const template = templates.find((t) => t.id === templateId)
+    if (!template) throw new BridgeError(`шаблон "${templateId}" не найден`, 'cli_error')
+    if (template.error) throw new BridgeError(`шаблон "${templateId}": ${template.error}`, 'cli_error')
+    return template
+  }
+
+  async function saveJob(job: WfJob, runId?: string | null): Promise<void> {
+    const stored = await orca.storage.get('jobs')
+    const jobs = (typeof stored === 'object' && stored !== null ? (stored as Record<string, unknown>) : {}) as Record<
+      string,
+      WfJob
+    >
+    if (runId !== undefined && runId !== null) job.runId = runId
+    jobs[job.id] = job
+    const ids = Object.keys(jobs).sort()
+    for (const id of ids.slice(0, Math.max(0, ids.length - 20))) delete jobs[id]
+    await orca.storage.set('jobs', jobs)
+    orca.panels.post('job.progress', { job })
+  }
+
+  async function runInstantiate(input: {
+    source: 'library' | 'project'
+    projectPath: string | null
+    templateId: string
+    objective: string
+    baseBranch: string | null
+    worktreeName: string
+    agent: string
+    /** Точное имя git-ветки рана без префикса логина; null — пусть Orca даст <логин>/<имя>. */
+    branch?: string | null
+    /** Контекст от предыдущей работы (ворктри/ран/файлы) — уходит в бриф координатора. */
+    context?: string | null
+    /** Модель рана: дефолт для шагов БЕЗ явной model в карточке/шаблоне. */
+    raiseModel?: string | null
+  }): Promise<string> {
+    const projectPath = input.projectPath ?? (await detectProject().catch(() => null))?.path ?? null
+    if (projectPath) bridge.pin(projectPath)
+    const template = await loadTemplate(input.source, projectPath, input.templateId)
+    const job: WfJob = {
+      id: `job_${Date.now().toString(36)}`,
+      kind: 'instantiate',
+      label: template.title,
+      status: 'running',
+      step: 'run-create',
+      runId: null,
+      error: null
+    }
+    await saveJob(job)
+    void (async () => {
+      try {
+        const objectiveSeed = input.objective.trim()
+        const vars: Record<string, string> = {
+          objective: objectiveSeed === '' ? 'Заголовок не задан; полную постановку передаст координатор после уточнения.' : objectiveSeed,
+          repo: projectPath ?? '',
+          base_branch: input.baseBranch ?? '',
+          worktree: input.worktreeName
+        }
+        // Название рана — ровно то, что ввёл человек (первая строка, до 120 символов);
+        // префикс титула шаблона убран — «development — …» не имел отношения к вводу.
+        // Пустой заголовок — fallback на титул шаблона.
+        const run = await cli<{ runId: string }>(
+          `orca orchestration run-create --objective ${shellQuote(objectiveSeed === '' ? template.title : objectiveSeed.split('\n')[0].slice(0, 120))} --json`
+        )
+        // Which project this Run belongs to, so the panel can scope its Runs list.
+        await orca.storage.set(`runmeta.${run.runId}`, {
+          projectPath,
+          templateId: template.id,
+          objective: input.objective,
+          context: input.context ?? null,
+          at: Date.now()
+        })
+        job.step = 'tasks'
+        await saveJob(job, run.runId)
+        stepsById = new Map(template.steps.map((s) => [s.id, s]))
+        // Resolve specialists into the steps, then flatten blocks into task units.
+        const specialists = await loadSpecialists(input.source === 'project' ? projectPath : null)
+        const specPaths = new Set<string>()
+        for (const step of template.steps) {
+          if (step.specFile) specPaths.add(step.specFile)
+          for (const child of step.sub ?? []) if (child.specFile) specPaths.add(child.specFile)
+        }
+        if (template.missingWorkers.length > 0) {
+          throw new BridgeError(
+            `нет карточек воркеров: ${template.missingWorkers.join(', ')} — создай их в .orca/workers или через кнопку «Воркеры» в редакторе`,
+            'cli_error'
+          )
+        }
+        const dir = await workflowsDir(input.source, projectPath)
+        const specs = specPaths.size > 0 ? await readFiles(dir, [...specPaths]) : {}
+        const resolved = resolveSteps(template, specialists, specs)
+        const { units, blockWatches } = materialize(resolved)
+        const taskOf = new Map<string, string>()
+        for (const unit of topoUnits(units)) {
+          if (!unit.agent) continue
+          const spec = applyPlaceholders(unit.spec ?? '', vars)
+          const title = applyPlaceholders(unit.title ?? unit.id, vars)
+          const specFile = `/tmp/wfv-${job.id}-${unit.id}.md`
+          await bridge.run(`printf %s ${shellQuote(toBase64(spec))} | base64 -d > ${specFile}`)
+          const deps = unit.deps.map((d) => taskOf.get(d)).filter((d): d is string => Boolean(d))
+          const depsFlag = deps.length > 0 ? ` --deps ${shellQuote(JSON.stringify(deps))}` : ''
+          const task = await cli<{ taskId: string; id?: string }>(
+            `orca orchestration task-create --run ${shellQuote(run.runId)} --task-title ${shellQuote(
+              `${unit.id} ${title}`
+            )} --spec-file ${specFile}${depsFlag} --json`
+          )
+          taskOf.set(unit.id, String(task.taskId ?? task.id ?? ''))
+          job.step = `task ${unit.id}`
+          await saveJob(job)
+          if (unit.gate) {
+            await bridge.run(
+              `orca orchestration gate-create --task ${shellQuote(
+                taskOf.get(unit.id) as string
+              )} --question ${shellQuote(applyPlaceholders(unit.gate.question, vars))} --options ${shellQuote(
+                JSON.stringify(unit.gate.options)
+              )} --json`
+            )
+          }
+        }
+        job.step = 'materialized'
+        await saveJob(job)
+        // Auto-pilot bookkeeping: per-task step configs, review retry pairs, optional subs.
+        const autoTasks: Record<string, { stepId: string; agent: string; model: string | null; effort: string | null; fallback: string[]; order: number }> = {}
+        for (const unit of units) {
+          const taskId = taskOf.get(unit.id)
+          if (!taskId || !unit.agent) continue
+          autoTasks[taskId] = {
+            stepId: unit.id,
+            agent: unit.agent,
+            // карточная модель приоритетна; модель рана — дефолт для карточек без model
+            model: unit.model ?? (input.raiseModel && input.raiseModel !== '' ? input.raiseModel : null),
+            effort: unit.model ? unit.effort : null,
+            fallback: unit.fallback ?? [],
+            // Flow position of the unit: the CLI reorders task-list freely (status flips,
+            // retries), so the panel must sort by this stamp to keep the template's order.
+            order: topoUnits(units).findIndex((u) => u.id === unit.id)
+          }
+        }
+        // aip semantics: on_reject on a review unit sends the work back to on_reject.goto.
+        const autoReviews: Record<
+          string,
+          { devTaskId: string; devStepId: string; maxRounds: number; source: 'verdict' | 'failure' }
+        > = {}
+        for (const unit of units) {
+          if (!unit.onReject) continue
+          const reviewTaskId = taskOf.get(unit.id)
+          const devTaskId = taskOf.get(unit.onReject.goto)
+          if (reviewTaskId && devTaskId) {
+            autoReviews[reviewTaskId] = {
+              devTaskId,
+              devStepId: unit.onReject.goto,
+              maxRounds: unit.onReject.maxRounds,
+              source: 'verdict'
+            }
+          }
+        }
+        // A parentless block with on_reject: any watched child failing counts as rejection.
+        const stepIdToTask = new Map<string, string>()
+        for (const unit of units) {
+          const t = taskOf.get(unit.id)
+          if (t) stepIdToTask.set(unit.id, t)
+        }
+        for (const watch of blockWatches) {
+          const devTaskId = stepIdToTask.get(watch.goto)
+          if (!devTaskId) continue
+          for (const childId of watch.children) {
+            const childTask = stepIdToTask.get(childId)
+            if (childTask) {
+              autoReviews[childTask] = { devTaskId, devStepId: watch.goto, maxRounds: watch.maxRounds, source: 'failure' }
+            }
+          }
+        }
+        // Optional sub-steps: started on a RUN: <id> request from the parent's report.
+        const autoOptionals: Record<string, { parentTaskId: string; stepId: string }> = {}
+        // Every sub-step task knows its owning block task, so the panel can nest them.
+        const autoChildren: Record<string, string> = {}
+        for (const unit of units) {
+          if (unit.role !== 'child') continue
+          const parentTaskId = stepIdToTask.get(unit.stepId)
+          const ownTaskId = taskOf.get(unit.id)
+          if (!ownTaskId) continue
+          // A pure block (no spec of its own) has no parent task: anchor by the step id,
+          // the panel renders such groups under a block header.
+          autoChildren[ownTaskId] = parentTaskId && parentTaskId !== ownTaskId ? parentTaskId : `step:${unit.stepId}`
+          if (unit.optional && parentTaskId) autoOptionals[ownTaskId] = { parentTaskId, stepId: unit.id }
+        }
+        // on_skip шага едет вместе с его гейтом: при материализации гейт лежит на удерживаемой
+        // задаче — по её id снапшот и найдёт цель пропуска.
+        const autoGates: Record<string, { goto: string | null }> = {}
+        for (const unit of units) {
+          if (!unit.gate) continue
+          const taskId = taskOf.get(unit.id)
+          if (taskId) autoGates[taskId] = { goto: unit.onSkip?.goto ?? null }
+        }
+        await orca.storage.set(`auto.${run.runId}`, {
+          worktreeName: input.worktreeName,
+          repoPath: projectPath,
+          baseBranch: input.baseBranch,
+          firstStarted: false,
+          tasks: autoTasks,
+          reviews: autoReviews,
+          optionals: autoOptionals,
+          children: autoChildren,
+          gates: autoGates,
+          verdicts: {},
+          rounds: {},
+          triedAgents: {},
+          actions: 0,
+          stopped: null,
+          driver: 'coordinator',
+          coordinatorTerminal: null
+        })
+        // The run is led by a live coordinator agent. First materialize the run's own
+        // worktree workspace (what a person expects to appear when a run starts), then
+        // launch the coordinator session THERE — the main checkout stays untouched.
+        try {
+          const baseFlag = input.baseBranch ? ` --base-branch ${shellQuote(input.baseBranch)}` : ''
+          // Явная ветка (--branch) подменяет сконструированное <логин>/<имя> целиком;
+          // в имя ветки разрешён ограниченный набор символов git — остальное срезаем.
+          const rawBranch = typeof input.branch === 'string' ? input.branch.trim() : ''
+          const branchFlag = rawBranch !== '' ? ` --branch ${shellQuote(rawBranch.replace(/[^A-Za-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '') || rawBranch)}` : ''
+          // Имя ворктри занято ЖИВЫМ раном — суффиксуем -2, -3, … (два рана в одном
+          // ворктри перебивают привязку панели). Но если ранов на нём нет — имя даём
+          // использовать повторно: продолжение работы в том же ворктри (план/openspec
+          // остаются на месте) важнее формальной уникальности имени.
+          const wantedName = input.worktreeName
+          let worktreeName = wantedName
+          try {
+            const taken = await bridge.json<{ result?: { worktrees?: Array<{ displayName?: string; path?: string }> } }>('orca worktree list --json')
+            const names = new Set<string>()
+            for (const w of taken.result?.worktrees ?? []) {
+              if (w.displayName) names.add(w.displayName)
+              const tail = (w.path ?? '').split('/').pop()
+              if (tail) names.add(tail)
+            }
+            if (names.has(worktreeName)) {
+              const busy = (await listRuns()).some((r) => (r.worktreePath ?? '').endsWith(`/${worktreeName}`))
+              if (busy) {
+                let n = 2
+                while (names.has(`${worktreeName}-${n}`)) n++
+                worktreeName = `${worktreeName}-${n}`
+              }
+            }
+          } catch {
+            // списка ворктри нет — создаём с именем как есть; Orca сам скажет, если занято
+          }
+          if (worktreeName !== wantedName) input.worktreeName = worktreeName
+          await bridge.run(
+            `orca worktree create --repo path:${shellQuote(projectPath ?? '.')} --name ${shellQuote(worktreeName)}${baseFlag}${branchFlag} --json || true`,
+            90_000
+          )
+          const list = await orca.host.call<{ workspaces: Array<{ id: string; name: string; path: string }> }>('workspace.list', undefined)
+          const runWorktree = list.workspaces.find((w) => w.name === input.worktreeName)
+            ?? list.workspaces.find((w) => w.path.endsWith(`/${input.worktreeName}`))
+          const home = runWorktree ?? list.workspaces.find((w) => w.path === projectPath) ?? list.workspaces[0]
+          const coordinator = specialists.find((sp) => sp.slug === 'coordinator')
+          const brief = coordinatorBrief(run.runId, template, objectiveSeed, input.worktreeName, projectPath, input.context ?? null)
+          // The brief lives as a file too: any session in the run's worktree can pick up the
+          // coordinator role (run-use + read the brief) — the role is portable, not nailed
+          // to the one session the plugin launched.
+          let runWorktreePath: string | null = null
+          try {
+            const wts = await bridge.json<{ result?: { worktrees?: Array<{ displayName?: string; path?: string }> } }>('orca worktree list --json')
+            const wtPath = (wts.result?.worktrees ?? []).find(
+              (w) => w.displayName === input.worktreeName || (w.path ?? '').endsWith(`/${input.worktreeName}`)
+            )?.path
+            runWorktreePath = wtPath ?? null
+            if (wtPath) {
+              const autoBefore = await loadAuto(run.runId)
+              if (autoBefore) {
+                autoBefore.worktreePath = wtPath
+                await saveAuto(run.runId, autoBefore)
+              }
+              await bridge.run(
+                `mkdir -p ${shellPath(`${wtPath}/.orca`)} && echo ${shellQuote(toBase64(brief))} | base64 -d > ${shellPath(`${wtPath}/.orca/coordinator-brief.md`)}`
+              )
+            }
+          } catch {
+            // файл брифа — удобство, ран живёт и без него
+          }
+          // The HOST agent.launch types the prompt the instant the terminal exists — a
+          // still-booting agent CLI means the brief lands in a bare shell and is lost. The
+          // CLI `orca agent launch` waits for the agent properly, so the coordinator starts
+          // through it, in the run's own worktree; one verification + retry as a belt.
+          const launchVerified = async (): Promise<string> => {
+            const selector = runWorktreePath ? `path:${runWorktreePath}` : `name:${input.worktreeName}`
+            const coordAgent = coordinator?.agent ?? input.agent
+            const coordModelFlag = coordinator?.model ? ` --model ${shellQuote(coordinator.model)}` : ''
+            const coordEffortFlag = coordinator?.model && coordinator?.effort ? ` --effort ${shellQuote(coordinator.effort)}` : ''
+            for (let attempt = 0; attempt < 2; attempt++) {
+              const out = await bridge.run(
+                `orca agent launch --agent ${shellQuote(coordAgent)}${coordModelFlag}${coordEffortFlag} --worktree ${shellQuote(selector)} --prompt ${shellQuote(brief)} --focus --json`,
+                60_000
+              )
+              let handle = ''
+              try {
+                const parsed = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1)) as { result?: { terminal?: { handle?: string }, terminalId?: string } }
+                handle = parsed.result?.terminal?.handle ?? parsed.result?.terminalId ?? ''
+              } catch {
+                // без хендла — просто доверяем запуску
+              }
+              if (handle === '') return handle
+              await sleep(coordLaunch.bootWaitMs)
+              try {
+                const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string; agentIdentity?: string | null }> } }>('orca terminal list --json')
+                const term = (listing.result?.terminals ?? []).find((t) => t.handle === handle)
+                if (!term || Boolean(term.agentIdentity) || /claude|codex|agent|zcode|opencode|antigravity|agy/i.test(term.title ?? '')) return handle
+                await bridge.run(`orca terminal close --terminal ${handle} || true`)
+              } catch {
+                return handle
+              }
+            }
+            throw new BridgeError('агент координатора не поднялся через CLI (2 попытки)', 'cli_error')
+          }
+          const launchedTerminal = await launchVerified()
+          void home
+          const stored = await loadAuto(run.runId)
+          if (stored) {
+            stored.worktreePath = runWorktreePath
+            stored.coordinatorTerminal = launchedTerminal
+            await saveAuto(run.runId, stored)
+          }
+          job.step = 'coordinator'
+          await saveJob(job, run.runId)
+        } catch (error) {
+          // The run exists and tasks are materialized; a failed launch leaves it to the panel.
+          job.error = `координатор не поднялся: ${message(error)}. Ран готов, водитель поднимается вручную: открой claude в ворктри рана и дай ему две команды — (1) orca orchestration run-use --id ${run.runId} --json  (2) прочитай .orca/coordinator-brief.md и веди флоу по нему`
+          await saveJob(job, run.runId)
+        }
+        job.step = 'done'
+        job.status = 'done'
+        await saveJob(job, run.runId)
+        await refresh()
+      } catch (error) {
+        job.status = 'failed'
+        job.error = message(error)
+        await saveJob(job)
+      }
+    })()
+    return job.id
+  }
+
+  // ---- handlers ------------------------------------------------------------------------------------
+
+  orca.panels.handle('runs.list', async () => {
+    everUsed = true
+    try {
+      return { runs: await listRuns(), error: null, epoch: panelEpoch }
+    } catch (error) {
+      return { runs: [], error: message(error), epoch: panelEpoch }
+    }
+  })
+
+  orca.panels.handle('workspaces.list', async () => {
+    everUsed = true
+    const list = await orca.host.call('workspace.list', undefined)
+    return {
+      workspaces: list.workspaces.map((w) => ({ id: w.id, kind: w.kind, name: w.name, path: w.path, branch: w.branch }))
+    }
+  })
+
+  orca.panels.handle('projects.list', async () => {
+    everUsed = true
+    const result = await cli<{ repos?: unknown }>('orca repo list --json')
+    const repos = asArray<Record<string, unknown>>(result.repos)
+    return {
+      projects: repos
+        .filter((repo) => field(repo, 'kind') === 'git')
+        .map((repo) => ({
+          repoId: String(field(repo, 'id') ?? ''),
+          name: String(field(repo, 'displayName') ?? ''),
+          path: String(field(repo, 'path') ?? '')
+        }))
+        .filter((p) => p.path !== '')
+    }
+  })
+
+  orca.panels.handle('state.get', async ({ runId }) => {
+    everUsed = true
+    try {
+      const snap = await snapshot(runId ?? null)
+      if (runId) void autopilot(runId, snap)
+      lastSnapshot = JSON.stringify({ ...snap, at: 0 })
+      await orca.storage.set('state.snapshot', snap)
+      return snap
+    } catch (error) {
+      const cached = await orca.storage.get('state.snapshot')
+      if (cached && typeof cached === 'object') {
+        // Honest staleness: the bridge failed, so say so instead of passing cache off as live.
+        return { ...(cached as WfSnapshot), at: Date.now(), error: `мост недоступен (${message(error)}) — показан последний снимок` }
+      }
+      return { at: Date.now(), run: null, tasks: [], gates: [], workers: [], error: message(error), pilot: null }
+    }
+  })
+
+  /** Привязывает хелпер-терминал моста к рану. Мутации задач (task-update, gate-resolve,
+   *  worker-start) требуют run-bound отправителя: координатор биндит СВОЙ терминал, наш
+   *  хелпер по умолчанию не привязан — без этого ручной ретрай из панели падал с
+   *  run_required. Идемпотентно и дёшево, зовём перед каждой мутацией из панели. */
+  async function bindRun(runId: string): Promise<void> {
+    await bridge.run(`orca orchestration run-use --id ${shellQuote(runId)} --json`)
+  }
+
+  /** Ещё не начатая задача (не работает, не завершена, не пропущена) — только такую skip и закрывает. */
+  const isOpenTask = (t: WfTask): boolean => !t.skipped && !['succeeded', 'failed', 'dispatched'].includes(t.status)
+
+  /** Что закрывает skip в гейте: удерживаемая задача и — при on_skip.goto — всё до целевого шага.
+   *  Берём только ещё не начатое: работающее и завершённое не трогаем. */
+  function skipTargets(
+    snap: WfSnapshot,
+    gate: WfGate,
+    stepOf: (taskId: string) => string | null
+  ): { held: WfTask | null; lead: WfTask[]; resumeAt: string | null } {
+    const held = snap.tasks.find((t) => t.id === gate.taskId) ?? null
+    if (!held) return { held: null, lead: [], resumeAt: null }
+    const open = isOpenTask
+    const heldStep = stepOf(held.id)
+    const sameStep = (t: WfTask): boolean => heldStep !== null && stepOf(t.id) === heldStep
+    const goto = gate.onSkip?.goto ?? null
+    if (goto === null) {
+      return { held, lead: snap.tasks.filter((t) => t.id !== held.id && sameStep(t) && open(t)), resumeAt: null }
+    }
+    const gotoOrders = snap.tasks.filter((t) => stepOf(t.id) === goto).map((t) => t.order)
+    const gotoOrder = gotoOrders.length > 0 ? Math.min(...gotoOrders.filter((o): o is number => typeof o === 'number')) : NaN
+    const from = held.order ?? 0
+    if (!Number.isFinite(gotoOrder) || gotoOrder <= from) {
+      throw new BridgeError(`on_skip.goto «${goto}»: шаг не найден в ране или не идёт после пропускаемого`, 'cli_error')
+    }
+    // По порядку флоу: задачи вне шаблона (без order) не пропускаем — они не часть шага
+    const inRange = (t: WfTask): boolean => typeof t.order === 'number' && t.order >= from && t.order < gotoOrder && stepOf(t.id) !== null
+    return {
+      held,
+      // дальние первыми: так очередь закрывается от хвоста к держимой задаче
+      lead: snap.tasks.filter((t) => t.id !== held.id && (sameStep(t) || inRange(t)) && open(t)).sort((a, b) => (b.order ?? 0) - (a.order ?? 0)),
+      resumeAt: goto
+    }
+  }
+
+  /** Пропуск через гейт: задачи закрываются как completed с пометкой ПРОПУЩЕН (статуса «пропущен»
+   *  у движка нет) и запоминаются в skipped.<run> — оттуда панель знает правду.
+   *
+   *  Порядок диктует движок: gate-resolve заново вычисляет статус удерживаемой задачи и возвращает
+   *  её в ready даже из completed — поэтому закрыть её ДО решения гейта нельзя. Последующие задачи
+   *  диапазона решение гейта не касается, их закрываем заранее; держимую — той же командой, что и
+   *  решение, чтобы окно, в котором координатор может увидеть её готовой, было короче одного
+   *  запуска CLI (проверено: ~0,4 с). */
+  async function skipGate(runId: string, gateId: string, question?: string | null): Promise<{ ok: true; skipped: string[]; resumeAt: string | null }> {
+    const snap = await snapshot(runId)
+    const gate = snap.gates.find((g) => g.id === gateId)
+    if (!gate) throw new BridgeError(`гейт ${gateId} не найден в ране`, 'cli_error')
+    if (gate.status !== 'pending') throw new BridgeError('гейт уже решён', 'cli_error')
+    const auto = await loadAuto(runId)
+    const stepOf = (taskId: string): string | null => auto?.tasks?.[taskId]?.stepId ?? null
+    const { held, lead, resumeAt } = skipTargets(snap, gate, stepOf)
+    const skipped: string[] = []
+    const remember = async (): Promise<void> => {
+      if (skipped.length === 0) return
+      const stored = (await storageGet<Record<string, unknown>>(`skipped.${runId}`).catch(() => null)) ?? {}
+      const at = Date.now()
+      for (const id of skipped) stored[id] = { at, gateId, goto: resumeAt }
+      await orca.storage.set(`skipped.${runId}`, stored).catch(() => undefined)
+    }
+    const finish = async (): Promise<void> => {
+      await remember()
+      // Координатор узнаёт о skip из ящика: закрытые задачи нельзя запускать, флоу — с resumeAt
+      try {
+        await bridge.run(
+          `orca orchestration send --to ${shellQuote(`run:${runId}`)} --subject ${shellQuote('Гейт решён из панели: skip')} --body ${shellQuote(
+            `Человек ответил на гейт «${gate.question}» → skip. Пропущены (задачи закрыты с пометкой ПРОПУЩЕН — НЕ запускать их): ${[held, ...lead]
+              .filter((t): t is WfTask => t !== null)
+              .map((t) => `«${t.title}»`)
+              .join(', ')}. Продолжай флоу${resumeAt ? ` с шага «${resumeAt}»` : ' со следующего шага за пропущенным'}.`
+          )} --json`
+        )
+      } catch {
+        // координатор увидит статусы при следующем ходе
+      }
+      void refresh()
+    }
+    if (!held) {
+      await bridge.run(`orca orchestration gate-resolve --id ${shellQuote(gateId)} --resolution skip --json`)
+      await finish()
+      return { ok: true as const, skipped, resumeAt }
+    }
+    // Отказ — до любых мутаций: работающий или завершённый шаг пропустить нельзя, и половина
+    // диапазона не должна остаться закрытой из-за того, что мы спохватились посреди.
+    if (!isOpenTask(held)) {
+      throw new BridgeError(
+        held.skipped
+          ? `шаг «${held.title}» уже пропущен`
+          : `шаг «${held.title}» уже ${held.status === 'dispatched' ? 'выполняется' : 'завершён'} — пропустить нельзя`,
+        'cli_error'
+      )
+    }
+    const marker = `ПРОПУЩЕН: решение гейта «${question ?? gate.question}» (skip)`
+    // Отправитель — явно в каждой команде: у моста retry дописывает --from только в конец строки
+    const from = await bridge.senderFlag()
+    for (const t of lead) {
+      await bridge.run(
+        `orca orchestration task-update --id ${shellQuote(t.id)} --status completed --result ${shellQuote(marker)} --json${from}`
+      )
+      skipped.push(t.id)
+    }
+    try {
+      await bridge.run(
+        `orca orchestration gate-resolve --id ${shellQuote(gateId)} --resolution skip --json${from} && ` +
+          `orca orchestration task-update --id ${shellQuote(held.id)} --status completed --result ${shellQuote(marker)} --json${from}`,
+        90_000
+      )
+      skipped.push(held.id)
+    } catch (error) {
+      // Единственный реальный отказ — координатор стартовал шаг в окне между двумя командами
+      await remember()
+      void refresh()
+      throw new BridgeError(
+        `гейт закрыт как skip, но шаг «${held.title}» уже стартован координатором — пропустить его не удалось` +
+          (skipped.length > 0 ? `; шаги позади (${skipped.length}) закрыты как пропущенные` : '') +
+          `. ${message(error)}`,
+        'cli_error'
+      )
+    }
+    await finish()
+    return { ok: true as const, skipped, resumeAt }
+  }
+
+  orca.panels.handle('gate.resolve', async ({ gateId, resolution, runId, question }) => {
+    everUsed = true
+    // Мутация — от терминала моста (run-use): чат-сессию нельзя заявить как --from
+    // (session_caller_chat_not_declarable), а терминал — объявляемая идентичность.
+    if (runId) await bindRun(runId)
+    if (resolution === 'skip') {
+      if (!runId) throw new BridgeError('skip: не указан ран', 'cli_error')
+      return skipGate(runId, gateId, question)
+    }
+    await bridge.run(
+      `orca orchestration gate-resolve --id ${shellQuote(gateId)} --resolution ${shellQuote(resolution)} --json`
+    )
+    // Ответ из панели должен дойти до того, кто его ждёт: закрытый гейт не будит сессию
+    // координатора (она могла закончить ход в ожидании ответа человека). Шлём сообщение
+    // в чат координатора; неудача не ломает resolve — статус он всё равно увидит.
+    if (runId) {
+      const q = typeof question === 'string' && question !== '' ? `«${question}»` : 'гейт'
+      // Будящего канала в чат у движка нет (уснувшую сессию будит только сообщение
+      // человека), поэтому — в ящик рана: координатор прочитает его командой check
+      // на следующем ходу, а панель подскажет человеку, что сказать координатору.
+      try {
+        await bridge.run(
+          `orca orchestration send --to ${shellQuote(`run:${runId}`)} --subject ${shellQuote(`Гейт решён из панели: ${resolution}`)} --body ${shellQuote(`Человек ответил на гейт ${q} → ${resolution}. Удерживаемый шаг разблокирован — продолжай флоу.`)} --json`
+        )
+      } catch {
+        // координатор узнает из статусов при следующем ходе
+      }
+    }
+    void refresh()
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('task.start', async ({ taskId, agent, model, effort, worktree, runId }) => {
+    everUsed = true
+    if (runId) await bindRun(runId)
+    const modelFlags = model ? ` --model ${shellQuote(model)}` : ''
+    const effortFlags = model && effort ? ` --effort ${shellQuote(effort)}` : ''
+    const result = await cli<{ dispatchId: string; state: string }>(
+      `orca orchestration worker-start --task ${shellQuote(taskId)} --agent ${shellQuote(agent)} --worktree ${shellQuote(
+        worktree
+      )}${modelFlags}${effortFlags} --json`,
+      90_000
+    )
+    void refresh()
+    return { dispatchId: result.dispatchId, state: result.state }
+  })
+
+  type WfProject = { repoId: string; name: string; path: string }
+  let projectCache: { at: number; project: WfProject | null; isWorkflow: boolean } | null = null
+  orca.panels.handle('project.current', async () => {
+    everUsed = true
+    if (projectCache && Date.now() - projectCache.at < 60_000) {
+      return { project: projectCache.project, isWorkflow: projectCache.isWorkflow }
+    }
+    const detected = await detectProject().catch(() => null)
+    const runs = await listRuns().catch(() => [] as WfRun[])
+    let project = detected
+    let isWorkflow = false
+    if (detected) {
+      isWorkflow = runs.some((r) => r.projectPath === detected.path) || (await workflowDirsExist(detected.path))
+    }
+    if (!isWorkflow) {
+      // Focus sits in a workspace that is not a workflow project (the home folder, a scratch
+      // pad): keep the panel on the project of the most recent run instead of blanking it.
+      const last = runs.find((r) => r.projectPath)?.projectPath
+      if (last) {
+        project = { repoId: detected?.repoId ?? '', name: last.split('/').filter(Boolean).pop() ?? last, path: last }
+        isWorkflow = true
+      }
+    }
+    projectCache = { at: Date.now(), project, isWorkflow }
+    bridge.pin(project?.path ?? null)
+    return { project, isWorkflow }
+  })
+
+  async function workflowDirsExist(projectPath: string): Promise<boolean> {
+    try {
+      const out = await bridge.run(
+        `if [ -d ${shellPath(`${projectPath}/.orca/workflows`)} ] || [ -d ${shellPath(`${projectPath}/.orca/workers`)} ] || [ -d ${shellPath(`${projectPath}/.orca/specialists`)} ]; then echo __WF_PROJ__; fi; true`
+      )
+      return out.includes('__WF_PROJ__')
+    } catch {
+      return false
+    }
+  }
+
+  async function detectProject(): Promise<WfProject | null> {
+    // The bridge terminal lives in the focused workspace, and `orca terminal list` (run through
+    // the bridge) carries each terminal's worktreeId "repoId::repoPath" — that names the project
+    // without workspace.readContext, which can hang forever in some window states. readContext,
+    // when it answers fast, still wins: it names the focused workspace's own first terminal.
+    const [context, combined] = await Promise.all([
+      Promise.race([
+        orca.host.call<{ terminals?: Array<{ id: string }> }>('workspace.readContext', undefined).catch(() => null),
+        sleep(3_000).then(() => null)
+      ]),
+      bridge.run(`echo __WFC__; orca terminal list --json; echo __WFR__; orca repo list --json; echo __WFE__`)
+    ])
+    const lines = combined.split('\n')
+    const between = (from: string, to: string): string => {
+      const start = lines.indexOf(from)
+      const end = lines.indexOf(to, start + 1)
+      return start >= 0 && end > start ? lines.slice(start + 1, end).join('\n') : ''
+    }
+    const terminalJson = between('__WFC__', '__WFR__')
+    const repoJson = between('__WFR__', '__WFE__')
+    if (!terminalJson) return null
+    const wanted = context?.terminals?.[0]?.id ?? ''
+    try {
+      const listing = JSON.parse(extractJson(terminalJson)) as { result?: { terminals?: Array<{ handle?: string; worktreeId?: string }> } }
+      const terminals = listing.result?.terminals ?? []
+      const entry = terminals.find((t) => t.handle === wanted)
+      const worktreeId = entry?.worktreeId ?? ''
+      const repoId = worktreeId.split('::')[0]
+      if (!repoId) return null
+      const repos = JSON.parse(extractJson(repoJson)) as { result?: { repos?: Array<{ id?: string; displayName?: string; path?: string; kind?: string }> } }
+      const repo = (repos.result?.repos ?? []).find((r) => r.id === repoId && (!r.kind || r.kind === 'git'))
+      if (!repo) return null
+      return { repoId, name: repo.displayName ?? '', path: repo.path ?? '' }
+    } catch {
+      return null
+    }
+  }
+
+  orca.panels.handle('template.list', async ({ source, projectPath }) => {
+    if (source === 'project' && projectPath) bridge.pin(projectPath)
+    return { templates: await listTemplates(source, projectPath ?? null) }
+  })
+
+  /** Сессии-доноры контекста для формы «Поднять Run»: прошлые раны плагина и живые
+   *  агент-сессии в ворктри проекта. Выбор превращается в строку контекста. */
+  orca.panels.handle('context.sessions', async ({ projectPath }) => {
+    everUsed = true
+    const out: Array<{ kind: 'run' | 'session'; label: string; value: string }> = []
+    const runs = await listRuns().catch(() => [])
+    // Воркер-сессии ранов (cwd = ворктри рана) не показываем: их артефакты
+    // уже покрывает донор-ран того же ворктри, в списке они только шумят.
+    const runWorktrees = new Set(runs.map((r) => (r.worktreePath ?? '').split('/').pop() ?? ''))
+    try {
+      for (const r of runs) {
+        if (projectPath && r.projectPath && r.projectPath !== projectPath) continue
+        const wtName = (r.worktreePath ?? '').split('/').pop() ?? ''
+        if (wtName === '') continue
+        out.push({
+          kind: 'run',
+          label: `ран: ${(r.objective || '(без заголовка)').slice(0, 44)} · ${wtName}`,
+          value: `ран ${r.runId}, ворктри ${wtName}: артефакты .orca/ (план, отчёты шагов, бриф координатора) и openspec/changes/* в этом ворктри`
+        })
+      }
+    } catch {
+      // ранов нет — не страшно
+    }
+    // Агент-сессии из поискового индекса Орки (вкладка «Агенты»): заголовок, папка,
+    // ветка. Широкие запросы + дедуп по сессии, свежие сверху.
+    try {
+      type Hit = { agent?: string; sessionId?: string; title?: string; cwd?: string; branch?: string | null; updatedAt?: string }
+      const bySid = new Map<string, Hit>()
+      for (const q of ['это', 'не', 'код', 'the', 'and']) {
+        try {
+          const raw = await bridge.run(`orca search ${shellQuote(q)} --sort newest --limit 100 --json`, 20_000)
+          const doc = parseJsonSafe<{ result?: { hits?: Hit[] } }>(raw)
+          for (const h of doc?.result?.hits ?? []) {
+            if (!h.sessionId || !h.cwd || h.cwd.endsWith('/projects/chat')) continue
+            if (!bySid.has(h.sessionId)) bySid.set(h.sessionId, h)
+          }
+        } catch {
+          // один зонд не прошёл — второй может
+        }
+      }
+      const recent = [...bySid.values()]
+        // воркер-сессии живых ранов закрывают их доноры-раны; сессии из удалённых
+        // ворктри бесполезны — папки нет, артефакты нечитаемы
+        .filter((h) => Boolean(h.cwd) && existsSync(h.cwd as string))
+        .filter((h) => !runWorktrees.has(h.cwd?.split('/').pop() ?? '\u0000'))
+        .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
+        .slice(0, 50)
+      for (const h of recent) {
+        const dir = h.cwd.split('/').pop() ?? h.cwd
+        out.push({
+          kind: 'session',
+          label: `${h.agent ?? 'агент'}: ${(h.title ?? 'без заголовка').slice(0, 40)} · ${dir}`,
+          value: `сессия ${h.agent ?? 'агента'} «${h.title ?? 'без заголовка'}» — рабочая папка ${h.cwd}${h.branch ? `, ветка ${h.branch}` : ''}: прочитай артефакты .orca/* и итоговые файлы в ней; детали — индекс сессий Орки (orca search), id ${h.sessionId}`
+        })
+      }
+    } catch {
+      // индекс недоступен — раны и терминалы остаются
+    }
+    try {
+      const listing = await bridge.json<{ result?: { terminals?: Array<{ handle?: string; title?: string; worktreeId?: string }> } }>('orca terminal list --json')
+      const seen = new Set<string>()
+      for (const t of listing.result?.terminals ?? []) {
+        const wt = t.worktreeId ?? ''
+        if (wt === '' || wt.endsWith('/projects/chat')) continue
+        if (!/claude|codex|agent|zcode|opencode|glm/i.test(t.title ?? '')) continue
+        const wtName = wt.split('/').pop() ?? ''
+        if (wtName === '' || seen.has(wtName)) continue
+        // собственный терминал-помощник моста — не сессия-донор
+        if ((t.handle ?? '') === bridge.bridgeHandle) continue
+        seen.add(wtName)
+        out.push({
+          kind: 'session',
+          label: `сессия: ${(t.title ?? 'агент').slice(0, 30)} · ${wtName}`,
+          value: `живая сессия «${t.title ?? 'агент'}» работает в ворктри ${wtName} — прочитай её артефакты .orca/* и итоговые файлы в этом ворктри`
+        })
+      }
+    } catch {
+      // списка терминалов нет — только раны
+    }
+    return { sessions: out }
+  })
+
+  orca.panels.handle('template.instantiate', async (input) => ({
+    jobId: await runInstantiate(input)
+  }))
+
+  orca.panels.handle('template.copy', async ({ from, to, templateId, fromProjectPath, toProjectPath }) => {
+    everUsed = true
+    const templates = await listTemplates(from, fromProjectPath ?? null)
+    const template = templates.find((t) => t.id === templateId)
+    if (!template) throw new BridgeError(`шаблон "${templateId}" не найден`, 'cli_error')
+    const fromDir = template.sourcePath as string
+    const toDir = await workflowsDir(to, toProjectPath ?? null)
+    // Библиотечный шаблон должен быть самодостаточным: карточки воркеров флоу
+    // (по всем шагам и подшагам) копируются в <lib>/workers, если их там ещё нет.
+    let copiedCards = 0
+    if (to === 'library') {
+      const slugs = new Set<string>()
+      for (const step of template.steps) {
+        if (step.worker) slugs.add(step.worker)
+        for (const sub of step.sub ?? []) if (sub.worker) slugs.add(sub.worker)
+      }
+      slugs.delete('')
+      if (slugs.size > 0) {
+        const projWorkers = `${(fromProjectPath ?? '').replace(/\/+$/, '')}/.orca/workers`
+        const libWorkers = (await libraryDir()).replace(/\/workflows$/, '/workers')
+        const names = [...slugs].map((x) => `-name ${shellQuote(`${x}.yaml`)}`).join(' -o ')
+        try {
+          const found = await bridge.run(`find ${shellQuote(projWorkers)} \( ${names} \) 2>/dev/null`)
+          const files = found.split('\n').map((x) => x.trim()).filter((x) => x.endsWith('.yaml'))
+          const missing = files.filter((f) => {
+            const slug = f.split('/').pop()?.replace(/\.yaml$/, '') ?? ''
+            return slug !== ''
+          })
+          if (files.length > 0) {
+            await bridge.run(`mkdir -p ${shellPath(libWorkers)}`)
+            for (const f of files) {
+              const slug = f.split('/').pop() ?? ''
+              await bridge.run(`[ -e ${shellQuote(`${libWorkers}/${slug}`)} ] || cp ${shellQuote(f)} ${shellPath(libWorkers)}/ && true`)
+              copiedCards += 1
+            }
+          }
+          void missing
+        } catch {
+          // карточки не скопировались — шаблон останется, но поднимется только в исходном проекте
+        }
+      }
+    }
+    await bridge.run(
+      `mkdir -p ${shellPath(toDir)} && cp ${shellQuote(`${fromDir}/${template.file}`)} ${shellPath(
+        toDir
+      )}/ && { [ -d ${shellQuote(`${fromDir}/specs`)} ] && cp -R ${shellQuote(`${fromDir}/specs`)} ${shellPath(
+        toDir
+      )}/; true; }`
+    )
+    return { ok: true as const }
+  })
+
+  /** Удаление шаблона из библиотеки (файл флоу; карточки не трогаем — общие).
+   *  Проектные шаблоны удаляются руками/редактором — тут только library. */
+  orca.panels.handle('template.delete', async ({ file }) => {
+    everUsed = true
+    const libDir = await libraryDir()
+    const name = String(file ?? '').split('/').pop() ?? ''
+    if (!/^[-a-zA-Z0-9_.]+\.workflow\.yaml$/.test(name)) throw new BridgeError('это не файл шаблона библиотеки', 'cli_error')
+    await bridge.run(`rm ${shellQuote(`${libDir}/${name}`)}`)
+    return { ok: true as const }
+  })
+
+  /** Открывает .workflow.yaml в граф-редакторе Orca (поддерживает и проект, и библиотеку). */
+  async function openTemplateFile(rawPath: string, projectPath: string | null, required: boolean): Promise<boolean> {
+    const absPath = expandHome(rawPath)
+    const list = await orca.host.call<{ workspaces: Array<{ id: string; name: string; path: string; branch: string | null }> }>('workspace.list', undefined)
+    const workspaces = list.workspaces ?? []
+    const byProject = projectPath ? workspaces.find((w) => w.path === projectPath) : undefined
+    const byPrefix = workspaces
+      .filter((w) => {
+        const root = w.path.replace(/\/+$/, '')
+        return root !== '' && absPath.startsWith(`${root}/`)
+      })
+      .sort((a, b) => b.path.length - a.path.length)[0]
+    const home = byProject ?? byPrefix
+    if (!home) {
+      if (required) {
+        throw new BridgeError(
+          `нет открытого воркспейса для файла — открой вручную: ${absPath}`,
+          'no_terminal'
+        )
+      }
+      return false
+    }
+    let activeId: string | null = null
+    try {
+      const context = await orca.host.call<{ branch: string; displayName: string } | null>('workspace.readContext', undefined)
+      if (context) {
+        activeId = (workspaces.find((w) => w.name === context.displayName)
+          ?? (context.branch ? workspaces.find((w) => w.branch === context.branch) : undefined))?.id ?? null
+      }
+    } catch {
+      activeId = null
+    }
+    if (activeId && activeId !== home.id) {
+      const direct = await orca.host.call('editor.open', { workspaceId: activeId, path: absPath }).catch(() => null)
+      if (direct) return true
+    }
+    const root = home.path.replace(/\/+$/, '')
+    const relPath = absPath.startsWith(`${root}/`) ? absPath.slice(root.length + 1) : absPath
+    await orca.host.call('workspace.open', { workspaceId: home.id }).catch(() => undefined)
+    await orca.host.call('editor.open', { workspaceId: home.id, path: relPath })
+    return true
+  }
+
+  /** Создаёт новый шаблон .workflow.yaml в проекте или библиотеке и открывает его в редакторе. */
+  orca.panels.handle('template.create', async ({ source, projectPath, id, title, basedOn }) => {
+    everUsed = true
+    const cleanId = String(id ?? '').trim().toLowerCase()
+    if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cleanId)) {
+      throw new BridgeError('id шаблона: латиница, цифры, «-» или «_» (например analytics-flow)', 'cli_error')
+    }
+    const cleanTitle = String(title ?? '').trim() || cleanId
+    const targetProject = source === 'project' ? (projectPath ?? (await detectProject().catch(() => null))?.path ?? null) : null
+    const dir = await workflowsDir(source, targetProject)
+    const fileName = `${cleanId}.workflow.yaml`
+    const filePath = `${dir}/${fileName}`
+    const existsOut = await bridge.run(
+      `if [ -e ${shellPath(filePath)} ] || [ -e ${shellPath(`${dir}/${cleanId}.yaml`)} ]; then echo __WF_EXISTS__; fi; true`
+    )
+    if (existsOut.includes('__WF_EXISTS__')) {
+      throw new BridgeError(`шаблон "${cleanId}" уже существует`, 'cli_error')
+    }
+    const yamlQuote = (s: string): string => `'${s.replace(/'/g, "''")}'`
+    let yamlContent: string | null = null
+    if (basedOn && String(basedOn).trim() !== '') {
+      const templates = await listTemplates(source, targetProject)
+      const baseTpl = templates.find((t) => t.id === basedOn)
+      if (!baseTpl) throw new BridgeError(`базовый шаблон "${basedOn}" не найден`, 'cli_error')
+      const files = await readFiles(dir, [baseTpl.file])
+      const raw = files[baseTpl.file]
+      if (raw) {
+        let updated = raw.replace(/^id:\s*.*$/m, `id: ${cleanId}`)
+        if (/^title:\s*.*$/m.test(updated)) {
+          updated = updated.replace(/^title:\s*.*$/m, `title: ${yamlQuote(cleanTitle)}`)
+        } else {
+          updated = updated.replace(/^id:\s*.*$/m, `id: ${cleanId}\ntitle: ${yamlQuote(cleanTitle)}`)
+        }
+        yamlContent = updated
+      }
+    }
+    if (!yamlContent) {
+      const specialists = await loadSpecialists(source === 'project' ? targetProject : null).catch(() => [] as WfSpecialist[])
+      const slugs = new Set(specialists.map((s) => s.slug))
+      const pick = (...names: string[]): string | null => names.find((n) => slugs.has(n)) ?? specialists[0]?.slug ?? null
+      const planWorker = pick('planner')
+      const devWorker = pick('developer', 'coder')
+      const reviewWorker = pick('code-reviewer', 'reviewer')
+      const stepBody = (worker: string | null, fallbackSpec: string): string =>
+        worker
+          ? `    worker: ${worker}`
+          : `    agent: claude\n    spec: ${yamlQuote(fallbackSpec)}`
+      yamlContent = [
+        '# workflow-view: layout plan:95,40; dev:95,200; review:95,360',
+        `id: ${cleanId}`,
+        `title: ${yamlQuote(cleanTitle)}`,
+        'steps:',
+        '  - id: plan',
+        "    title: 'План'",
+        stepBody(planWorker, 'Собери контекст и составь план решения задачи: {{objective}}.'),
+        '    deps: []',
+        '  - id: dev',
+        "    title: 'Реализация'",
+        stepBody(devWorker, 'Реализуй задачу по согласованному плану: {{objective}}.'),
+        '    deps: [plan]',
+        '  - id: review',
+        "    title: 'Ревью кода'",
+        stepBody(reviewWorker, 'Проверь изменения на корректность и регрессии. Заверши строкой VERDICT: approve | request-changes.'),
+        '    deps: [dev]',
+        '    on_reject: { goto: dev, max_rounds: 3 }',
+        ''
+      ].join('\n')
+    }
+    await bridge.run(
+      `mkdir -p ${shellPath(dir)} && printf %s ${shellQuote(toBase64(yamlContent))} | base64 -d > ${shellPath(filePath)}`
+    )
+    const opened = await openTemplateFile(filePath, targetProject, false).catch(() => false)
+    return { ok: true as const, id: cleanId, file: fileName, path: expandHome(filePath), opened }
+  })
+
+  orca.panels.handle('template.edit', async ({ source, projectPath, templateId }) => {
+    everUsed = true
+    const effSource = source ?? (projectPath ? 'project' : 'library')
+    const templates = await listTemplates(effSource, projectPath)
+    const template = templates.find((t) => t.id === templateId)
+    if (!template) throw new BridgeError(`шаблон "${templateId}" не найден`, 'cli_error')
+    const filePath = `${template.sourcePath}/${template.file}`
+    await openTemplateFile(filePath, effSource === 'project' ? projectPath : null, true)
+    return { opened: true as const }
+  })
+
+  /** Файлы плана для подтверждения: новейший openspec-change в ворктри рана. Человек
+   *  апрувит гейт — должен видеть, ЧТО апрувит, по ссылкам на файлы, а не по памяти. */
+  orca.panels.handle('plan.files', async ({ runId }) => {
+    everUsed = true
+    const run = (await listRuns()).find((r) => r.runId === runId)
+    const wt = run?.worktreePath ?? null
+    if (!wt) return { change: null, worktreePath: null, files: [] }
+    const out = await bridge.run(
+      `cd ${shellPath(`${wt}/openspec/changes`)} 2>/dev/null && c=$(ls -t | grep -v '^archive$' | head -1) && ` +
+        `echo "__CHG__$c" && cd "$c" && find . -type f -name '*.md' | sed 's|^\\./||' | sort; true`
+    )
+    let change: string | null = null
+    const files: string[] = []
+    for (const line of out.split('\n')) {
+      if (line.startsWith('__CHG__')) change = line.slice('__CHG__'.length).trim()
+      else if (line.trim() !== '' && change) files.push(line.trim())
+    }
+    return { change, worktreePath: wt, files }
+  })
+
+  orca.panels.handle('file.open', async ({ worktreePath, rel }) => {
+    everUsed = true
+    const list = await orca.host.call<{ workspaces: Array<{ id: string; path: string }> }>('workspace.list', undefined)
+    const ws = list.workspaces.find((w) => w.path === worktreePath)
+    if (!ws) {
+      throw new BridgeError(`воркспейс рана не открыт в Orca — файл: ${worktreePath}/${rel}`, 'no_terminal')
+    }
+    await orca.host.call('workspace.open', { workspaceId: ws.id }).catch(() => undefined)
+    await orca.host.call('editor.open', { workspaceId: ws.id, path: rel })
+    return { opened: true as const }
+  })
+
+  orca.panels.handle('job.get', async ({ jobId }) => {
+    const stored = await orca.storage.get('jobs')
+    const jobs = (typeof stored === 'object' && stored !== null ? stored : {}) as Record<string, WfJob>
+    return { job: jobs[jobId] ?? null }
+  })
+
+  orca.panels.handle('settings.get', async () => {
+    const library = await orca.settings.get('libraryDir')
+    const agent = await orca.settings.get('defaultAgent')
+    return {
+      libraryDir: typeof library === 'string' && library.trim() !== '' ? library.trim() : DEFAULT_LIBRARY,
+      refreshMs: clampRefresh(await orca.settings.get('refreshMs')),
+      defaultAgent: typeof agent === 'string' && agent.trim() !== '' ? agent.trim() : 'claude'
+    }
+  })
+
+  orca.panels.handle('settings.save', async (input) => {
+    const libraryDir = input.libraryDir.trim() !== '' ? input.libraryDir.trim() : DEFAULT_LIBRARY
+    const defaultAgent = input.defaultAgent.trim() !== '' ? input.defaultAgent.trim() : 'claude'
+    const refreshMs = clampRefresh(input.refreshMs)
+    await orca.settings.set('libraryDir', libraryDir)
+    await orca.settings.set('refreshMs', refreshMs)
+    await orca.settings.set('defaultAgent', defaultAgent)
+    return { libraryDir, refreshMs, defaultAgent }
+  })
+
+  orca.panels.handle('templates.updated', async ({ projectPath, yaml }) => {
+    everUsed = true
+    // Local parse, no bridge: the editor already holds the document, the panel swaps it in.
+    const sourcePath = `${projectPath.replace(/\/+$/, '')}/.orca/workflows`
+    let template: WfTemplate
+    try {
+      const parsed = parseTemplate('editor', parseYaml(yaml))
+      template = {
+        id: parsed.id,
+        title: parsed.title,
+        source: 'project',
+        sourcePath,
+        file: `${parsed.id}.workflow.yaml`,
+        steps: parsed.steps,
+        error: null,
+        missingWorkers: []
+      }
+    } catch (error) {
+      template = {
+        id: 'editor',
+        title: 'Черновик редактора',
+        source: 'project',
+        sourcePath,
+        file: 'editor.workflow.yaml',
+        steps: [],
+        error: message(error),
+        missingWorkers: []
+      }
+    }
+    orca.panels.post('templates.changed', { projectPath, template })
+    return { template }
+  })
+
+  orca.panels.handle('run.meta.set', async ({ runId, projectPath }) => {
+    everUsed = true
+    await orca.storage.set(`runmeta.${runId}`, { projectPath, at: Date.now() })
+    void refresh()
+    return { ok: true as const }
+  })
+
+  /** The editor knows the template's worker slugs, not its project (focus lies): pick the
+   *  project whose cards actually cover those slugs — focused project first, then the
+   *  last-run project, then every repo with .orca/workers. */
+  orca.panels.handle('workers.listSmart', async ({ slugs }) => {
+    everUsed = true
+    const wanted: string[] = Array.isArray(slugs) ? slugs.map(String).filter((x) => x !== '') : []
+    const candidates: string[] = []
+    let detectedPath: string | null = null
+    try {
+      const meta = await orca.storage.get('runmeta.' + String(await orca.storage.get('html.runId') ?? ''))
+      if (meta && typeof meta === 'object') {
+        const mp = (meta as { projectPath?: unknown }).projectPath
+        if (typeof mp === 'string' && mp !== '') detectedPath = mp
+      }
+    } catch {
+      detectedPath = null
+    }
+    if (detectedPath) candidates.push(detectedPath)
+    try {
+      const repos = await bridge.json<{ result?: { repos?: Array<{ path?: string }> } }>('orca repo list --json')
+      for (const r of repos.result?.repos ?? []) if (r.path && !candidates.includes(r.path)) candidates.push(r.path)
+    } catch {
+      // репозитории недоступны — обойдёмся фокусным
+    }
+    let best: { path: string; workers: WfSpecialist[]; score: number } | null = null
+    for (const path of candidates) {
+      let workers: WfSpecialist[]
+      try {
+        workers = await loadSpecialists(path, true)
+      } catch {
+        continue
+      }
+      if (workers.length === 0) continue
+      const score = wanted.length === 0 ? 0 : wanted.filter((slug) => workers.some((w) => w.slug === slug)).length
+      if (!best || score > best.score) best = { path, workers, score }
+      if (best.score === wanted.length) break
+    }
+    if (!best) return { workers: [], projectPath: null }
+    return { workers: best.workers, projectPath: best.path }
+  })
+
+  orca.panels.handle('workers.list', async ({ projectPath }) => {
+    everUsed = true
+    return { workers: await loadSpecialists(projectPath, true) }
+  })
+
+  orca.panels.handle('workers.save', async ({ projectPath, slug, agent, model, effort, swarm, spec }) => {
+    if (projectPath) bridge.pin(projectPath)
+    everUsed = true
+    const clean = slug.trim().replace(/[^a-z0-9-]/g, '-')
+    if (clean === '') throw new BridgeError('slug воркера не может быть пустым', 'cli_error')
+    const dir = `${projectPath.replace(/\/+$/, '')}/.orca/workers`
+    const yaml = [
+      `agent: ${agent.trim() || 'claude'}`,
+      model && model.trim() !== '' ? `model: ${model.trim()}` : null,
+      effort && effort.trim() !== '' ? `effort: ${effort.trim()}` : null,
+      swarm && swarm.enable === true
+        ? ['swarm:', '  enable: true', typeof swarm.limit === 'number' && swarm.limit > 0 ? `  limit: ${Math.floor(swarm.limit)}` : null].filter((x): x is string => x !== null).join('\n')
+        : null,
+      spec.trim() !== '' ? `prompt: |\n${spec.replace(/\n$/, '').split('\n').map((l) => '  ' + l).join('\n')}` : null
+    ].filter((x): x is string => x !== null).join('\n') + '\n'
+    await bridge.run(
+      `mkdir -p ${shellPath(dir)} && echo ${shellQuote(toBase64(yaml))} | base64 -d > ${shellPath(`${dir}/${clean}.yaml`)}`
+    )
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('workers.delete', async ({ projectPath, slug }) => {
+    if (projectPath) bridge.pin(projectPath)
+    everUsed = true
+    // Refuse while any project template still references the worker.
+    const wfDir = `${projectPath.replace(/\/+$/, '')}/.orca/workflows`
+    let listing = ''
+    try {
+      listing = await bridge.run(`ls -1 ${shellPath(wfDir)} 2>/dev/null || true`)
+    } catch {
+      listing = ''
+    }
+    for (const file of listing.split('\n').map((l) => l.trim()).filter(Boolean)) {
+      let raw = ''
+      try {
+        raw = fromBase64(await bridge.run(`base64 < ${shellPath(`${wfDir}/${file}`)}`))
+      } catch {
+        continue
+      }
+      try {
+        const template = parseTemplate(file.replace(/\.yaml$/, ''), parseYaml(raw))
+        const uses = [...template.steps, ...template.steps.flatMap((st) => st.sub ?? [])]
+          .some((st) => st.specialist === slug)
+        if (uses) throw new BridgeError(`специалиста «${slug}» используется шаблоном ${file} — сначала убери его из шаблона`, 'cli_error')
+      } catch (error) {
+        if (error instanceof BridgeError) throw error
+      }
+    }
+    const rmRoot = projectPath.replace(/\/+$/, '')
+    await bridge.run(`rm -f ${shellPath(`${rmRoot}/.orca/workers/${slug}.yaml`)} ${shellPath(`${rmRoot}/.orca/specialists/${slug}.yaml`)}`)
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('pilot.resume', async ({ runId }) => {
+    everUsed = true
+    const state = await loadAuto(runId)
+    if (!state) throw new BridgeError(`ран ${runId} не ведётся автопилотом`, 'cli_error')
+    state.stopped = null
+    await saveAuto(runId, state)
+    void refresh()
+    return { ok: true as const }
+  })
+
+  /** Пересобирает .orca/coordinator-brief.md рана из ТЕКУЩИХ шаблона и карточек —
+   *  чтобы живой координатор можно было осведомить об изменениях конфигурации (рой,
+   *  правки промтов, новые воркеры). Сессию координатора трогает человек сам. */
+  orca.panels.handle('run.brief.refresh', async ({ runId }) => {
+    everUsed = true
+    const auto = await loadAuto(runId)
+    if (!auto) throw new BridgeError(`ран ${runId} без AutoState — бриф не собрать`, 'cli_error')
+    const meta = await storageGet<{ projectPath?: unknown; templateId?: unknown; objective?: unknown }>(`runmeta.${runId}`)
+    const templateId = typeof meta?.templateId === 'string' && meta.templateId !== '' ? meta.templateId : null
+    if (!templateId) throw new BridgeError(`у рана ${runId} не записан templateId — бриф не собрать`, 'cli_error')
+    const projectPath = auto.repoPath ?? (typeof meta?.projectPath === 'string' ? meta.projectPath : null)
+    // Шаблон: сначала проект, затем библиотека
+    let template: WfTemplate | null = null
+    if (projectPath) {
+      try { template = await loadTemplate('project', projectPath, templateId) } catch { template = null }
+    }
+    if (!template) {
+      try { template = await loadTemplate('library', null, templateId) } catch { template = null }
+    }
+    if (!template) throw new BridgeError(`шаблон "${templateId}" не найден ни в проекте, ни в библиотеке`, 'cli_error')
+    const specialists = await loadSpecialists(projectPath)
+    const resolved = resolveSteps(template, specialists, {})
+    const objective = typeof meta?.objective === 'string' ? meta.objective : ''
+    const brief = coordinatorBrief(runId, { ...template, steps: resolved }, objective, auto.worktreeName, projectPath, typeof meta?.context === 'string' ? meta.context : null)
+    let wt: string | null = auto.worktreePath ?? null
+    if (!wt && projectPath && auto.worktreeName) {
+      wt = `${homedir()}/orca/workspaces/${projectPath.split('/').filter(Boolean).pop()}/${auto.worktreeName}`
+    }
+    if (!wt) throw new BridgeError('ворктри рана неизвестен — некуда писать бриф', 'cli_error')
+    await bridge.run(
+      `mkdir -p ${shellPath(`${wt}/.orca`)} && echo ${shellQuote(toBase64(brief))} | base64 -d > ${shellPath(`${wt}/.orca/coordinator-brief.md`)}`
+    )
+    void refresh()
+    return { ok: true as const, briefPath: `${wt}/.orca/coordinator-brief.md` }
+  })
+
+  orca.panels.handle('task.report', async (input) => {
+    everUsed = true
+    let dispatchId: string | undefined = input.dispatchId ?? undefined
+    let taskId: string | null | undefined = input.taskId ?? undefined
+    if (input.runId && (input.taskId || dispatchId)) {
+      const snap = await snapshot(input.runId)
+      if (!dispatchId && input.taskId) {
+        const task = snap.tasks.find((t) => t.id === input.taskId)
+        dispatchId = task?.dispatchId ?? snap.workers.find((w) => w.taskId === input.taskId)?.dispatchId ?? undefined
+      }
+      // dispatchId без taskId: поднимаем taskId из снимка — без него write-through не
+      // сможет проверить сабджект done-сообщения и не должен писать вердикт вообще.
+      if (dispatchId && taskId === undefined) {
+        taskId = snap.workers.find((w) => w.dispatchId === dispatchId)?.taskId ?? null
+      }
+    }
+    if (!dispatchId) throw new BridgeError('у шага ещё нет отчёта — воркер не запускался', 'cli_error')
+    return { report: await readWorkerReport(dispatchId, taskId === undefined ? undefined : taskId) }
+  })
+
+  orca.panels.handle('task.attemptVerdicts', async ({ runId, taskId }) => {
+    everUsed = true
+    const snap = await snapshot(runId)
+    const dispatches = snap.workers.filter((w) => w.taskId === taskId).map((w) => w.dispatchId)
+    const verdicts: Record<string, 'approve' | 'request-changes' | null> = {}
+    for (const dispatchId of dispatches) {
+      const report = await readWorkerReport(dispatchId, taskId)
+      verdicts[dispatchId] = report === '' ? null : parseVerdict(report)
+    }
+    return { verdicts }
+  })
+
+  orca.panels.handle('task.retry', async ({ runId, taskId }) => {
+    everUsed = true
+    const snap = await snapshot(runId)
+    const byId = new Map(snap.tasks.map((t) => [t.id, t]))
+    if (!byId.has(taskId)) throw new BridgeError(`задача ${taskId} не в ране ${runId}`, 'cli_error')
+    // Мутации — от терминала моста (chat-сессия не объявляема через --from).
+    await bindRun(runId)
+    // The step itself and everything downstream of it.
+    const downstream = new Set<string>([taskId])
+    let grew = true
+    while (grew) {
+      grew = false
+      for (const t of snap.tasks) {
+        if (downstream.has(t.id)) continue
+        if (t.deps.some((d) => downstream.has(d))) {
+          downstream.add(t.id)
+          grew = true
+        }
+      }
+    }
+    for (const id of downstream) {
+      await bridge.run(`orca orchestration task-update --id ${shellQuote(id)} --status pending --json`)
+    }
+    // Resume the autopilot and forget failover history for the reset tail.
+    const state = await loadAuto(runId)
+    if (state) {
+      state.stopped = null
+      for (const id of downstream) {
+        delete state.triedAgents?.[id]
+        // состояние может быть неполным (старые раны, раны без ревью) — не падать на нём
+        if (state.verdicts) delete state.verdicts[id]
+      }
+      await saveAuto(runId, state)
+    }
+    // Пропуск снят: хвост возвращается в работу — записи о пропуске больше не правда
+    const skippedStored = await storageGet<Record<string, unknown>>(`skipped.${runId}`).catch(() => null)
+    if (skippedStored && typeof skippedStored === 'object') {
+      const next: Record<string, unknown> = {}
+      for (const [key, value] of Object.entries(skippedStored ?? {})) if (!downstream.has(key)) next[key] = value
+      await orca.storage.set(`skipped.${runId}`, next).catch(() => undefined)
+    }
+    void refresh()
+    return { ok: true as const, reset: [...downstream] }
+  })
+
+  orca.panels.handle('ui.set', async ({ key, value }) => {
+    everUsed = true
+    if (!key.startsWith('html.')) throw new BridgeError('ui.set пишет только ключи html.*', 'cli_error')
+    await orca.storage.set(key, value)
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('run.agents.set', async ({ runId, agents }) => {
+    everUsed = true
+    await orca.storage.set(`agents.${runId}`, agents)
+    void refresh()
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('bridge.reset', async () => {
+    await bridge.reset()
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('bridge.info', async () => {
+    everUsed = true
+    return { terminalId: bridge.current() }
+  })
+
+  orca.panels.handle('bridge.debug', async () => bridge.stats())
+
+  /** The focused workspace's path — the session the panel lives in; runs bind to it. */
+  orca.panels.handle('session.workspace', async () => {
+    everUsed = true
+    try {
+      const context = await Promise.race([
+        orca.host.call<{ branch: string; displayName: string } | null>('workspace.readContext', undefined),
+        sleep(3_000).then(() => null)
+      ])
+      if (!context) return { path: null }
+      // Список воркспейсов берём у хоста, не через мост: мост бывает занят живым координатором,
+      // и привязка рана к сессии не должна зависеть от очереди команд терминала.
+      const list = await orca.host.call<{ workspaces?: Array<{ path?: string; name?: string; displayName?: string; branch?: string | null }> }>('workspace.list', undefined)
+      const ws = (list.workspaces ?? []).find((w) => (w.displayName ?? w.name) === context.displayName)
+        ?? (list.workspaces ?? []).find((w) => w.branch != null && w.branch === context.branch)
+      return { path: ws?.path ?? null }
+    } catch {
+      return { path: null }
+    }
+  })
+
+  /** Available models from Orca's agent catalog (per agent, as discovered on this machine):
+   *  what a proxy actually resolves — the ids a worker card's `model:` may use. */
+  let modelsCache: { at: number; models: Array<{ id: string; label: string; agent: string }> } | null = null
+  orca.panels.handle('models.list', async () => {
+    everUsed = true
+    if (modelsCache && Date.now() - modelsCache.at < 300_000) return { models: modelsCache.models }
+    const out = await bridge.run(
+      `sqlite3 ${shellQuote(`${homedir()}/Library/Application Support/orca/agent-model-catalog.db`)} "SELECT value FROM rows;"`,
+      10_000
+    )
+    const models: Array<{ id: string; label: string; agent: string }> = []
+    for (const chunk of out.split('\n')) {
+      try {
+        const doc = JSON.parse(chunk) as { agent?: string; discovered?: { models?: Array<{ id?: string; label?: string }> } }
+        for (const m of doc.discovered?.models ?? []) {
+          if (m.id) models.push({ id: m.id, label: m.label ?? m.id, agent: doc.agent ?? '' })
+        }
+      } catch {
+        // не-json строка — пропускаем
+      }
+    }
+    modelsCache = { at: Date.now(), models }
+    return { models }
+  })
+
+  /** The engine has no run-delete command; the records live in the runtime's sqlite db
+   *  (its schema carries DELETE triggers). One run at a time, never one with live workers. */
+  orca.panels.handle('run.delete', async ({ runId }) => {
+    everUsed = true
+    const id = String(runId ?? '').trim()
+    if (!id.startsWith('run_')) throw new BridgeError('это не id рана', 'cli_error')
+    const db = `${homedir()}/Library/Application Support/orca/orchestration.db`
+    const live = await bridge.run(
+      `sqlite3 ${shellQuote(db)} "SELECT COUNT(*) FROM worker_dispatches wd JOIN dispatch_contexts dc ON wd.dispatch_id = dc.id WHERE dc.run_id = '${id.replace(/'/g, '')}' AND wd.state IN ('starting','ready');"`
+    )
+    if (Number(live.trim()) > 0) throw new BridgeError('у рана есть работающие воркеры — сначала останови их', 'cli_error')
+    await bridge.run(
+      [
+        `sqlite3 ${shellQuote(db)} <<'SQL'`,
+        'BEGIN;',
+        `DELETE FROM messages WHERE run_id = '${id}';`,
+        `DELETE FROM deliveries WHERE run_id = '${id}';`,
+        `DELETE FROM worker_dispatches WHERE dispatch_id IN (SELECT dispatch_id FROM dispatch_contexts WHERE run_id = '${id}');`,
+        `DELETE FROM dispatch_contexts WHERE run_id = '${id}';`,
+        `DELETE FROM tasks WHERE run_id = '${id}';`,
+        `DELETE FROM decision_gates WHERE run_id = '${id}';`,
+        `DELETE FROM runs WHERE id = '${id}';`,
+        'COMMIT;',
+        'SQL'
+      ].join('\n')
+    )
+    await orca.storage.delete(`runmeta.${id}`).catch(() => undefined)
+    await orca.storage.delete(`auto.${id}`).catch(() => undefined)
+    await orca.storage.delete(`agents.${id}`).catch(() => undefined)
+    await orca.storage.delete(`skipped.${id}`).catch(() => undefined)
+    // удалили ран, за которым следил цикл опроса — отвязываем, чтобы в кэш
+    // не писалась пустая оболочка удалённого (панель перепривяжется сама)
+    if ((await orca.storage.get('html.runId').catch(() => null)) === id) {
+      await orca.storage.delete('html.runId').catch(() => undefined)
+    }
+    void refresh()
+    return { ok: true }
+  })
+
+
+
+
+}
+
+function message(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+export function deactivate(): void {
+  stopTimer?.()
+  stopTimer = null
+  void activeBridge?.reset()
+  activeBridge = null
+}
