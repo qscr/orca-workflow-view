@@ -215,7 +215,11 @@ declare module 'orca' {
         projectPath: string | null
         templateId: string
         objective: string
+        description?: string | null
         baseBranch: string | null
+        branch?: string | null
+        context?: string | null
+        raiseModel?: string | null
         worktreeName: string
         agent: string
       }
@@ -240,11 +244,11 @@ declare module 'orca' {
     'job.get': { input: { jobId: string }; output: { job: WfJob | null } }
     /** Plugin settings the Settings tab shows and saves. */
     'settings.get': {
-      output: { libraryDir: string; refreshMs: number; defaultAgent: string }
+      output: { libraryDir: string; refreshMs: number; defaultAgent: string; sidebarStatus?: boolean; sidebarStatusMode?: 'workspace' | 'run' | 'off' }
     }
     'settings.save': {
-      input: { libraryDir: string; refreshMs: number; defaultAgent: string }
-      output: { libraryDir: string; refreshMs: number; defaultAgent: string }
+      input: { libraryDir: string; refreshMs: number; defaultAgent: string; sidebarStatus?: boolean; sidebarStatusMode?: 'workspace' | 'run' | 'off' }
+      output: { libraryDir: string; refreshMs: number; defaultAgent: string; sidebarStatus?: boolean; sidebarStatusMode?: 'workspace' | 'run' | 'off' }
     }
     /** Specialists of a project (.orca/specialists) — the editor's dropdowns and manager. */
     'workers.list': { input: { projectPath: string }; output: { workers: WfSpecialist[] } }
@@ -283,5 +287,18 @@ declare module 'orca' {
     /** Posted when the graph editor changed a project template: the panel swaps it in
      *  without touching the bridge. */
     'templates.changed': { projectPath: string; template: WfTemplate }
+    /** Posted when an external plugin prefills the Run launch form via local IPC. */
+    'prefill.applied': {
+      source?: 'library' | 'project'
+      templateId?: string
+      projectPath?: string | null
+      objective?: string
+      description?: string
+      context?: string
+      worktreeName?: string
+      baseBranch?: string | null
+      branch?: string | null
+      agent?: string
+    }
   }
 }

@@ -31,11 +31,22 @@ const STYLE = `
 .wfv-edge{fill:none;stroke:var(--orca-muted-foreground);stroke-width:1.6;cursor:pointer}
 .wfv-edge:hover,.wfv-edge.selected{stroke:var(--orca-accent);stroke-width:2.4}
 .wfv-tmp{fill:none;stroke:var(--orca-accent);stroke-width:1.6;stroke-dasharray:4 3}
-.wfv-badge{fill:var(--orca-warning)}
+.wfv-badge{fill:var(--orca-warning, #d29922)}
 .wfv-inspector{width:270px;border-left:1px solid var(--orca-border);background:var(--orca-card);padding:10px;overflow:auto;box-sizing:border-box}
 .wfv-inspector label{display:block;margin:8px 0 2px;font-size:11px;color:var(--orca-muted-foreground)}
-.wfv-inspector input[type=text],.wfv-inspector textarea{width:100%;box-sizing:border-box;padding:4px 6px;border:1px solid var(--orca-input);border-radius:var(--orca-radius);background:var(--orca-background);color:var(--orca-foreground);font:12px ui-monospace,monospace}
+.wfv-inspector input[type=text],.wfv-inspector textarea,.wfv-inspector select{width:100%;box-sizing:border-box;padding:4px 6px;border:1px solid var(--orca-input);border-radius:var(--orca-radius);background:var(--orca-background);color:var(--orca-foreground);font:12px ui-monospace,monospace}
+.wfv-inspector select{font-family:-apple-system,system-ui,sans-serif;height:26px;cursor:pointer}
 .wfv-inspector textarea{min-height:70px;resize:vertical}
+.wfv-inspector .hint-box{margin:6px 0 2px;padding:6px 8px;border:1px solid var(--orca-border);border-radius:var(--orca-radius);background:var(--orca-muted);font-size:11px;color:var(--orca-muted-foreground);line-height:1.4}
+.wfv-inspector .hint-box.warn{border-color:var(--orca-warning,#d29922);color:var(--orca-foreground)}
+.wfv-inspector .inline-btn{margin-top:6px;font:11.5px inherit;padding:3px 8px;border:1px solid var(--orca-border);border-radius:var(--orca-radius);background:var(--orca-background);color:var(--orca-foreground);cursor:pointer}
+.wfv-inspector .inline-btn:hover{background:var(--orca-border)}
+.wfv-inspector details.override-box{margin:8px 0 4px;border:1px solid var(--orca-border);border-radius:var(--orca-radius);background:var(--orca-background);padding:4px 8px}
+.wfv-inspector details.override-box summary{cursor:pointer;font-size:11px;color:var(--orca-muted-foreground);user-select:none;list-style:none;display:flex;align-items:center;gap:5px}
+.wfv-inspector details.override-box summary::-webkit-details-marker{display:none}
+.wfv-inspector details.override-box summary::before{content:'▸';font-size:10px;opacity:.8}
+.wfv-inspector details.override-box[open] summary::before{content:'▾'}
+.wfv-inspector details.override-box .override-body{padding:4px 0 4px}
 .wfv-inspector .row{display:flex;gap:6px;align-items:center}
 .wfv-inspector .del{margin-top:14px;border-color:var(--orca-destructive);color:var(--orca-destructive);background:none;padding:4px 10px;border-radius:var(--orca-radius);cursor:pointer;font:12px inherit}
 .wfv-spmgr{position:fixed;top:42px;right:0;bottom:0;width:330px;background:var(--orca-card);border-left:1px solid var(--orca-border);box-shadow:-6px 0 18px rgba(0,0,0,.25);z-index:40;padding:12px;overflow:auto;box-sizing:border-box;color:var(--orca-foreground);font:12.5px -apple-system,system-ui,sans-serif}
@@ -94,7 +105,9 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     '<marker id="wfv-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
     '<path d="M0,0 L10,5 L0,10 z" fill="var(--orca-muted-foreground)"/></marker>' +
     '<marker id="wfv-arrow-reject" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">' +
-    '<path d="M0,0 L10,5 L0,10 z" fill="var(--orca-warning, #d29922)"/></marker></defs>' +
+    '<path d="M0,0 L10,5 L0,10 z" fill="var(--orca-warning, #d29922)"/></marker>' +
+    `<clipPath id="wfv-node-clip"><rect x="8" y="0" width="${NODE_W - 16}" height="${NODE_H}"/></clipPath>` +
+    `<clipPath id="wfv-sub-clip"><rect x="8" y="0" width="${NODE_W - 36}" height="${NODE_H - 14}"/></clipPath></defs>` +
     '<g class="wfv-viewport"></g></svg></div>' +
     '<aside class="wfv-inspector"></aside></div>'
   document.body.append(root)
@@ -130,6 +143,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   // ---- project workers: dropdown data + the manager panel -------------------------
   type Sp = { slug: string; agent: string; model: string | null; effort: string | null; swarm: { enabled: boolean; limit: number | null } | null; spec: string | null; error: string | null }
   let specialists: Sp[] = []
+  let specialistsLoaded = false
   /** Модели из каталога Орки (что реально резолвит прокси) — подсказки выпадашек model. */
   let catalogModels: string[] = []
   const modelOptions = (): string[] => [...new Set([...catalogModels, ...specialists.map((sp) => sp.model).filter((m): m is string => Boolean(m))])]
@@ -165,7 +179,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       spError = 'воркеры не загрузились: ' + (e instanceof Error ? e.message : String(e)) +
         ' — если редактор был открыт до обновления плагина, закрой вкладку и открой файл заново'
     }
-    renderInspector()
+    specialistsLoaded = true
+    render()
   }
   void loadSpecialists()
 
@@ -561,8 +576,31 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   }
 
   function render(): void {
+    syncHead()
     renderCanvas()
     renderInspector()
+  }
+
+  function fitSvgText(el: SVGTextElement, fullText: string, maxWidthPx: number): void {
+    el.textContent = fullText
+    if (!fullText) return
+    try {
+      if (el.getComputedTextLength() <= maxWidthPx) return
+      let lo = 1
+      let hi = fullText.length
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        el.textContent = fullText.slice(0, mid).trimEnd() + '…'
+        if (el.getComputedTextLength() <= maxWidthPx) lo = mid
+        else hi = mid - 1
+      }
+      el.textContent = fullText.slice(0, lo).trimEnd() + '…'
+    } catch {
+      const approxChars = Math.max(8, Math.floor(maxWidthPx / 7))
+      if (fullText.length > approxChars) {
+        el.textContent = fullText.slice(0, approxChars - 1).trimEnd() + '…'
+      }
+    }
   }
 
   /** Everything except the inspector, so field typing can redraw without losing focus. */
@@ -616,7 +654,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     for (const step of graph.steps) {
       const p = graph.layout[step.id] ?? { x: 0, y: 0 }
       const g = document.createElementNS('http://www.w3.org/2000/svg', 'g')
-      g.setAttribute('class', 'wfv-node' + (step.agent ? '' : ' barrier') + (selection?.kind === 'node' && selection.id === step.id ? ' selected' : ''))
+      const hasExecutor = Boolean(step.agent || step.specialist)
+      g.setAttribute('class', 'wfv-node' + (hasExecutor ? '' : ' barrier') + (selection?.kind === 'node' && selection.id === step.id ? ' selected' : ''))
       g.setAttribute('transform', `translate(${p.x} ${p.y})`)
       const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
       rect.setAttribute('width', String(NODE_W))
@@ -627,34 +666,42 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         const badge = document.createElementNS('http://www.w3.org/2000/svg', 'circle')
         badge.setAttribute('class', 'wfv-badge')
         badge.setAttribute('cx', String(NODE_W - 14))
-        badge.setAttribute('cy', '14')
-        badge.setAttribute('r', '6')
+        badge.setAttribute('cy', '16')
+        badge.setAttribute('r', '5')
         const badgeTitle = document.createElementNS('http://www.w3.org/2000/svg', 'title')
         badgeTitle.textContent = `Гейт: ${step.gate.question}`
         badge.append(badgeTitle)
         g.append(badge)
       }
+      const titleText = `${step.id}${step.title ? ' · ' + step.title : ''}`
       const title = document.createElementNS('http://www.w3.org/2000/svg', 'text')
-      title.setAttribute('x', '10')
-      title.setAttribute('y', '20')
-      title.textContent = `${step.id}${step.title ? ' · ' + step.title : ''}`
+      title.setAttribute('x', '12')
+      title.setAttribute('y', '21')
+      title.setAttribute('clip-path', 'url(#wfv-node-clip)')
       title.setAttribute('style', 'font-size:12px;font-weight:600')
       const sub = document.createElementNS('http://www.w3.org/2000/svg', 'text')
       sub.setAttribute('class', 'sub')
-      sub.setAttribute('x', '10')
-      sub.setAttribute('y', '38')
+      sub.setAttribute('x', '12')
+      sub.setAttribute('y', '40')
+      sub.setAttribute('clip-path', 'url(#wfv-node-clip)')
       const card = step.specialist ? specialists.find((sp) => sp.slug === step.specialist) : undefined
-      sub.textContent = step.specialist
-        ? (card ? `${step.specialist} · ${card.agent}${card.model ? ' · ' + card.model : ''}` : `${step.specialist} · нет карточки`)
+      const effectiveModel = step.model ?? card?.model ?? null
+      const subText = step.specialist
+        ? (card
+            ? `${step.specialist} · ${card.agent}${effectiveModel ? ' · ' + effectiveModel : ''}`
+            : specialistsLoaded ? `${step.specialist} · нет карточки` : step.specialist)
         : step.agent
           ? `${step.agent}${step.model ? ' · ' + step.model : ''}${step.specFile ? ' · ' + step.specFile : ''}`
-          : 'барьер / гейт'
+          : (step.sub.length > 0 ? 'контейнер проверок' : 'барьер / гейт')
       const sub2 = document.createElementNS('http://www.w3.org/2000/svg', 'text')
       sub2.setAttribute('class', 'sub')
-      sub2.setAttribute('x', '10')
-      sub2.setAttribute('y', '54')
-      sub2.textContent = step.gate ? '⏿ ' + step.gate.question.slice(0, 26) : step.onReject ? `on_reject → ${step.onReject.goto}` : ''
-      g.append(title, sub, sub2)
+      sub2.setAttribute('x', '12')
+      sub2.setAttribute('y', '58')
+      sub2.setAttribute('clip-path', 'url(#wfv-node-clip)')
+      const sub2Text = step.gate ? '⏿ ' + step.gate.question : step.onReject ? `on_reject → ${step.onReject.goto}` : ''
+      const nodeTooltip = document.createElementNS('http://www.w3.org/2000/svg', 'title')
+      nodeTooltip.textContent = [titleText, subText, sub2Text].filter(Boolean).join('\n')
+      g.append(nodeTooltip, title, sub, sub2)
       for (const side of ['in', 'out'] as const) {
         const port = document.createElementNS('http://www.w3.org/2000/svg', 'circle')
         port.setAttribute('class', 'wfv-port')
@@ -691,16 +738,21 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         beginNodeDrag(e, step.id)
       })
       viewport.append(g)
+      fitSvgText(title, titleText, step.gate ? NODE_W - 38 : NODE_W - 24)
+      fitSvgText(sub, subText, NODE_W - 24)
+      fitSvgText(sub2, sub2Text, NODE_W - 24)
 
       // Sub-steps: real blocks to the right, joined by a right-pointing arrow.
       const parentP = graph.layout[step.id] ?? { x: 0, y: 0 }
+      const subW = NODE_W - 20
+      const subH = NODE_H - 14
       for (const child of step.sub) {
         const cp = graph.layout[child.id] ?? { x: 0, y: 0 }
         const arrow = document.createElementNS('http://www.w3.org/2000/svg', 'path')
         const ax = parentP.x + NODE_W
         const ay = parentP.y + NODE_H / 2
         const bx = cp.x
-        const by = cp.y + NODE_H / 2
+        const by = cp.y + subH / 2
         const mid = (ax + bx) / 2
         arrow.setAttribute('d', `M ${ax} ${ay} C ${mid} ${ay}, ${mid} ${by}, ${bx} ${by}`)
         arrow.setAttribute('class', 'wfv-edge sub-edge')
@@ -714,28 +766,36 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         )
         sg.setAttribute('transform', `translate(${cp.x} ${cp.y})`)
         const srect = document.createElementNS('http://www.w3.org/2000/svg', 'rect')
-        srect.setAttribute('width', String(NODE_W - 30))
-        srect.setAttribute('height', String(NODE_H - 14))
+        srect.setAttribute('width', String(subW))
+        srect.setAttribute('height', String(subH))
         srect.setAttribute('rx', '8')
         sg.append(srect)
+        const t1Text = `${child.id}${child.title ? ' · ' + child.title : ''}`
         const t1 = document.createElementNS('http://www.w3.org/2000/svg', 'text')
         t1.setAttribute('x', '10')
-        t1.setAttribute('y', '18')
+        t1.setAttribute('y', '20')
+        t1.setAttribute('clip-path', 'url(#wfv-sub-clip)')
         t1.setAttribute('style', 'font-size:11.5px;font-weight:600')
-        t1.textContent = `${child.id}${child.title ? ' · ' + child.title : ''}`
         const t2 = document.createElementNS('http://www.w3.org/2000/svg', 'text')
         t2.setAttribute('class', 'sub')
         t2.setAttribute('x', '10')
-        t2.setAttribute('y', '34')
+        t2.setAttribute('y', '38')
+        t2.setAttribute('clip-path', 'url(#wfv-sub-clip)')
         const childCard = child.specialist ? specialists.find((sp) => sp.slug === child.specialist) : undefined
-      t2.textContent = child.specialist
-        ? (childCard ? `${child.specialist} · ${childCard.agent}${childCard.model ? ' · ' + childCard.model : ''}` : `${child.specialist} · нет карточки`)
-        : child.agent ?? '?'
+        const childModel = child.model ?? childCard?.model ?? null
+        const t2Text = child.specialist
+          ? (childCard
+              ? `${child.specialist} · ${childCard.agent}${childModel ? ' · ' + childModel : ''}`
+              : specialistsLoaded ? `${child.specialist} · нет карточки` : child.specialist)
+          : child.agent ?? '?'
+        const subTooltip = document.createElementNS('http://www.w3.org/2000/svg', 'title')
+        subTooltip.textContent = [t1Text, t2Text].filter(Boolean).join('\n')
+        sg.append(subTooltip)
         if (child.optional) {
           const t3 = document.createElementNS('http://www.w3.org/2000/svg', 'text')
           t3.setAttribute('class', 'sub')
           t3.setAttribute('x', '10')
-          t3.setAttribute('y', '46')
+          t3.setAttribute('y', '52')
           t3.textContent = 'опциональный'
           sg.append(t3)
         }
@@ -747,6 +807,8 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
           beginNodeDrag(e, child.id)
         })
         viewport.append(sg)
+        fitSvgText(t1, t1Text, subW - 20)
+        fitSvgText(t2, t2Text, subW - 20)
       }
     }
     if (tmpEdge) {
@@ -776,6 +838,218 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   // ---- inspector -----------------------------------------------------------------------
   /** True while a field's own input handler runs: push() keeps the inspector (and focus). */
   let softEdit = false
+  type ExecutorMode = 'worker' | 'agent' | 'barrier'
+  type PromptMode = 'inline' | 'file'
+  const executorModeOverrides = new Map<string, ExecutorMode>()
+  const promptModeOverrides = new Map<string, PromptMode>()
+  const KNOWN_AGENTS = ['claude', 'codex', 'antigravity', 'zcode', 'opencode', 'gemini', 'copilot']
+
+  function selectField(
+    label: string,
+    value: string,
+    options: Array<{ value: string; label: string }>,
+    onChange: (v: string) => void
+  ): HTMLElement {
+    const wrap = document.createElement('div')
+    const l = document.createElement('label')
+    l.textContent = label
+    const select = document.createElement('select')
+    for (const opt of options) {
+      const el = document.createElement('option')
+      el.value = opt.value
+      el.textContent = opt.label
+      if (opt.value === value) el.selected = true
+      select.append(el)
+    }
+    select.addEventListener('change', () => onChange(select.value))
+    wrap.append(l, select)
+    return wrap
+  }
+
+  function resolveExecutorMode(
+    key: string,
+    item: { specialist: string | null; agent: string | null },
+    allowBarrier: boolean
+  ): ExecutorMode {
+    if (item.specialist) return 'worker'
+    if (item.agent) return 'agent'
+    const remembered = executorModeOverrides.get(key)
+    if (remembered && (allowBarrier || remembered !== 'barrier')) return remembered
+    return allowBarrier ? 'barrier' : 'worker'
+  }
+
+  function resolvePromptMode(key: string, item: { spec: string | null; specFile: string | null }): PromptMode {
+    if (item.specFile) return 'file'
+    if (item.spec) return 'inline'
+    return promptModeOverrides.get(key) ?? 'inline'
+  }
+
+  function appendWorkerPicker(
+    target: { specialist: string | null; agent: string | null },
+    onUpdated: () => void
+  ): Sp | undefined {
+    const selectedSlug = target.specialist ?? ''
+    const matched = selectedSlug ? specialists.find((sp) => sp.slug === selectedSlug) : undefined
+    if (specialists.length > 0) {
+      const opts: Array<{ value: string; label: string }> = [
+        { value: '', label: '— выбери воркера —' },
+        ...specialists.map((sp) => ({
+          value: sp.slug,
+          label: `${sp.slug} (${sp.agent}${sp.model ? ' · ' + sp.model : ''})`
+        }))
+      ]
+      if (selectedSlug && !matched) {
+        opts.splice(1, 0, { value: selectedSlug, label: `${selectedSlug} (карточка не найдена)` })
+      }
+      inspector.append(
+        selectField('Воркер (.orca/workers)', selectedSlug, opts, (v) => {
+          target.specialist = v === '' ? null : v
+          if (target.specialist) target.agent = null
+          onUpdated()
+        })
+      )
+    } else {
+      inspector.append(
+        field('Имя воркера (.orca/workers)', selectedSlug, (v) => {
+          target.specialist = v.trim() === '' ? null : v.trim()
+          if (target.specialist) target.agent = null
+          onUpdated()
+        }, 'например, developer')
+      )
+    }
+
+    const box = document.createElement('div')
+    box.className = matched ? 'hint-box' : 'hint-box warn'
+    if (matched) {
+      box.textContent = `Карточка: ${matched.agent}${matched.model ? ' · ' + matched.model : ''}${matched.effort ? ' · effort ' + matched.effort : ''}`
+    } else if (selectedSlug) {
+      box.textContent = `Карточка «${selectedSlug}» не найдена в .orca/workers/`
+    } else {
+      box.textContent = specialists.length > 0
+        ? 'Выбери готовую карточку воркера из списка выше.'
+        : 'В проекте пока нет карточек воркеров в .orca/workers/.'
+    }
+    const manageBtn = document.createElement('button')
+    manageBtn.type = 'button'
+    manageBtn.className = 'inline-btn'
+    manageBtn.textContent = matched ? 'Редактировать воркеров…' : 'Создать / открыть воркеры…'
+    manageBtn.addEventListener('click', () => toggleSpecialists())
+    const btnWrap = document.createElement('div')
+    btnWrap.append(manageBtn)
+    box.append(btnWrap)
+    inspector.append(box)
+    return matched
+  }
+
+  function appendPromptFields(
+    key: string,
+    target: { spec: string | null; specFile: string | null }
+  ): void {
+    const mode = resolvePromptMode(key, target)
+    inspector.append(
+      selectField(
+        'Промпт шага',
+        mode,
+        [
+          { value: 'inline', label: 'Текст промпта прямо в шаге' },
+          { value: 'file', label: 'Файл промпта (specFile)' }
+        ],
+        (v) => {
+          const next: PromptMode = v === 'file' ? 'file' : 'inline'
+          promptModeOverrides.set(key, next)
+          if (next === 'file') {
+            target.spec = null
+          } else {
+            target.specFile = null
+          }
+          push()
+        }
+      )
+    )
+    if (mode === 'file') {
+      inspector.append(
+        field('specFile (путь в каталоге шаблонов)', target.specFile ?? '', (v) => {
+          target.specFile = v.trim() === '' ? null : v.trim()
+          target.spec = null
+          push()
+        }, 'prompts/dev.md')
+      )
+    } else {
+      const specLabel = document.createElement('label')
+      specLabel.textContent = 'Текст промпта'
+      inspector.append(specLabel)
+      const specArea = document.createElement('textarea')
+      specArea.value = target.spec ?? ''
+      specArea.placeholder = 'Задача: {{objective}}.\nОпиши инструкции для агента…'
+      specArea.addEventListener('input', () => {
+        softEdit = true
+        try {
+          target.spec = specArea.value === '' ? null : specArea.value
+          target.specFile = null
+          push()
+        } finally {
+          softEdit = false
+        }
+      })
+      inspector.append(specArea)
+    }
+  }
+
+  function appendModelFields(
+    container: HTMLElement,
+    target: { agent: string | null; model: string | null; effort: string | null; fallback: string[] },
+    card: Sp | undefined,
+    collapsible: boolean
+  ): void {
+    void loadCatalogModels()
+    let host = container
+    if (collapsible) {
+      const hasOverride = Boolean(target.model || target.effort || target.fallback.length > 0)
+      const details = document.createElement('details')
+      details.className = 'override-box'
+      if (hasOverride) details.open = true
+      const summary = document.createElement('summary')
+      const activeCount = (target.model ? 1 : 0) + (target.effort ? 1 : 0) + (target.fallback.length > 0 ? 1 : 0)
+      summary.textContent = activeCount > 0
+        ? `Переопределить параметры карточки (${activeCount})`
+        : 'Переопределить параметры карточки (опц.)'
+      const body = document.createElement('div')
+      body.className = 'override-body'
+      details.append(summary, body)
+      container.append(details)
+      host = body
+    }
+
+    host.append(
+      comboField(
+        'Модель (опц.) — каталог',
+        target.model ?? '',
+        modelOptions,
+        (v) => { target.model = v.trim() === '' ? null : v.trim(); push() },
+        card && !target.model && card.model ? card.model : ''
+      )
+    )
+    host.append(
+      comboField(
+        'Effort (только с моделью)',
+        target.effort ?? '',
+        () => effortsFor(target.agent ?? card?.agent),
+        (v) => { target.effort = v.trim() === '' ? null : v.trim(); push() },
+        card && !target.effort && card.effort ? card.effort : ''
+      )
+    )
+    host.append(
+      comboField(
+        'Fallback — агенты при провале (через запятую)',
+        target.fallback.join(', '),
+        () => KNOWN_AGENTS,
+        (v) => {
+          target.fallback = v.split(',').map((a) => a.trim()).filter(Boolean)
+          push()
+        }
+      )
+    )
+  }
 
   function field(label: string, value: string, onInput: (v: string) => void, placeholder = ''): HTMLElement {
     const wrap = document.createElement('div')
@@ -918,23 +1192,52 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
         push()
       }))
       inspector.append(field('Заголовок', child.title ?? '', (v) => { child.title = v === '' ? null : v; push() }))
-      inspector.append(field('worker — имя воркера', child.specialist ?? '', (v) => {
-        child.specialist = v.trim() === '' ? null : v.trim()
-        if (child.specialist) child.agent = null
-        push()
-      }))
-      const childCard = child.specialist ? specialists.find((sp) => sp.slug === child.specialist) : undefined
-      inspector.append(comboField('Агент (если без воркера)', child.agent ?? '', () => ['claude', 'codex', 'zcode', 'opencode'], (v) => {
-        child.agent = v.trim() === '' ? null : v.trim()
-        if (child.agent) child.specialist = null
-        push()
-      }, childCard && !child.agent ? childCard.agent : ''))
-      void loadCatalogModels()
-      inspector.append(comboField('Модель (опц.) — каталог', child.model ?? '', modelOptions, (v) => { child.model = v.trim() === '' ? null : v.trim(); push() }, childCard && !child.model && childCard.model ? childCard.model : ''))
-      inspector.append(comboField('Fallback — агенты при провале', child.fallback.join(', '), () => ['claude', 'codex', 'zcode', 'kimi', 'gemini'], (v) => {
-        child.fallback = v.split(',').map((a) => a.trim()).filter(Boolean)
-        push()
-      }))
+      const subKey = `sub:${parent.id}:${child.id}`
+      const subMode = resolveExecutorMode(subKey, child, false)
+      inspector.append(
+        selectField(
+          'Способ задания исполнителя',
+          subMode,
+          [
+            { value: 'worker', label: 'Выбор готового воркера' },
+            { value: 'agent', label: 'Ручное описание агента' }
+          ],
+          (v) => {
+            const next: ExecutorMode = v === 'agent' ? 'agent' : 'worker'
+            executorModeOverrides.set(subKey, next)
+            if (next === 'worker') {
+              child.agent = null
+              child.spec = null
+              child.specFile = null
+              if (!child.specialist && specialists.length > 0) {
+                child.specialist = specialists[0].slug
+              }
+            } else {
+              child.specialist = null
+              if (!child.agent) child.agent = 'claude'
+            }
+            push()
+          }
+        )
+      )
+
+      let childCard: Sp | undefined
+      if (subMode === 'worker') {
+        childCard = appendWorkerPicker(child, () => push())
+      } else {
+        inspector.append(
+          comboField('Агент', child.agent ?? '', () => KNOWN_AGENTS, (v) => {
+            child.agent = v.trim() === '' ? null : v.trim()
+            if (child.agent) child.specialist = null
+            push()
+          }, 'claude')
+        )
+      }
+
+      appendModelFields(inspector, child, childCard, subMode === 'worker')
+      if (subMode === 'agent') {
+        appendPromptFields(subKey, child)
+      }
       const optLabel = document.createElement('label')
       optLabel.textContent = 'Опциональный (стартует только по RUN: из отчёта родителя)'
       const optRow = document.createElement('div')
@@ -978,21 +1281,64 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       push()
     }))
     inspector.append(field('Заголовок', step.title ?? '', (v) => { step.title = v === '' ? null : v; push() }))
-    inspector.append(field('worker — имя воркера (называется один раз)', step.specialist ?? '', (v) => {
-      step.specialist = v.trim() === '' ? null : v.trim()
-      if (step.specialist) step.agent = null // либо specialist, либо agent
-      push()
-    }))
-    const sc = step.specialist ? specialists.find((sp) => sp.slug === step.specialist) : undefined
-    const scHint = document.createElement('div')
-    scHint.style.cssText = 'font-size:10.5px;color:var(--orca-muted-foreground);margin:-4px 0 4px'
-    scHint.textContent = sc ? `карточка: ${sc.agent}${sc.model ? ' · ' + sc.model : ''}${sc.effort ? ' · effort ' + sc.effort : ''}` : (step.specialist ? 'карточка воркера не найдена' : '')
-    inspector.append(scHint)
-    inspector.append(field('Агент (пусто = из карточки/барьер)', step.agent ?? '', (v) => {
-      step.agent = v.trim() === '' ? null : v.trim()
-      if (step.agent) step.specialist = null
-      push()
-    }, sc && !step.agent ? sc.agent : ''))
+    const stepKey = `node:${step.id}`
+    const stepMode = resolveExecutorMode(stepKey, step, true)
+    inspector.append(
+      selectField(
+        'Способ задания исполнителя',
+        stepMode,
+        [
+          { value: 'worker', label: 'Выбор готового воркера' },
+          { value: 'agent', label: 'Ручное описание агента' },
+          { value: 'barrier', label: 'Без исполнителя (барьер / блок)' }
+        ],
+        (v) => {
+          const next: ExecutorMode = v === 'agent' ? 'agent' : v === 'barrier' ? 'barrier' : 'worker'
+          executorModeOverrides.set(stepKey, next)
+          if (next === 'worker') {
+            step.agent = null
+            step.spec = null
+            step.specFile = null
+            if (!step.specialist && specialists.length > 0) {
+              step.specialist = specialists[0].slug
+            }
+          } else if (next === 'agent') {
+            step.specialist = null
+            if (!step.agent) step.agent = 'claude'
+          } else {
+            step.specialist = null
+            step.agent = null
+            step.model = null
+            step.effort = null
+            step.fallback = []
+            step.spec = null
+            step.specFile = null
+          }
+          push()
+        }
+      )
+    )
+
+    let sc: Sp | undefined
+    if (stepMode === 'worker') {
+      sc = appendWorkerPicker(step, () => push())
+    } else if (stepMode === 'agent') {
+      inspector.append(
+        comboField('Агент', step.agent ?? '', () => KNOWN_AGENTS, (v) => {
+          step.agent = v.trim() === '' ? null : v.trim()
+          if (step.agent) step.specialist = null
+          push()
+        }, 'claude')
+      )
+    } else {
+      const barrierHint = document.createElement('div')
+      barrierHint.className = 'hint-box'
+      barrierHint.textContent = step.sub.length > 0
+        ? 'Контейнер проверок: своего агента нет, запускаются только подшаги блока.'
+        : 'Барьер: шаг без агента — используется как точка синхронизации или гейт подтверждения.'
+      inspector.append(barrierHint)
+    }
+
     if (step.sub.length > 0) {
       const subHead = document.createElement('label')
       subHead.textContent = `Подшаги (${step.sub.length}) — параллельный блок`
@@ -1005,25 +1351,16 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
       }
       const subHint = document.createElement('div')
       subHint.style.cssText = 'font-size:11px;color:var(--orca-muted-foreground);margin:4px 0 0'
-      subHint.textContent = 'Подшаги задаются в YAML (sub:) — редактор сохраняет их как есть.'
+      subHint.textContent = 'Кликни по подшагу на графе справа, чтобы настроить его свойства.'
       inspector.append(subHint)
     }
-    void loadCatalogModels()
-    inspector.append(comboField('Модель (опц.) — каталог', step.model ?? '', modelOptions, (v) => { step.model = v.trim() === '' ? null : v.trim(); push() }, sc && !step.model && sc.model ? sc.model : ''))
-    const stepSpecialistForEffort = specialists.find((sp) => sp.slug === step.specialist)
-    inspector.append(comboField('Effort (только с моделью)', step.effort ?? '', () => effortsFor(step.agent ?? stepSpecialistForEffort?.agent), (v) => { step.effort = v.trim() === '' ? null : v.trim(); push() }, sc && !step.effort && sc.effort ? sc.effort : ''))
-    inspector.append(comboField('Fallback — агенты при провале (через запятую вводится вручную)', step.fallback.join(', '), () => ['claude', 'codex', 'zcode', 'kimi', 'gemini'], (v) => {
-      step.fallback = v.split(',').map((a) => a.trim()).filter(Boolean)
-      push()
-    }))
-    inspector.append(field('specFile (путь в каталоге шаблонов)', step.specFile ?? '', (v) => { step.specFile = v.trim() === '' ? null : v.trim(); step.spec = null; push() }))
-    const specLabel = document.createElement('label')
-    specLabel.textContent = 'промпт (инлайн; шаг без карточки воркера)'
-    inspector.append(specLabel)
-    const specArea = document.createElement('textarea')
-    specArea.value = step.spec ?? ''
-    specArea.addEventListener('input', () => { step.spec = specArea.value === '' ? null : specArea.value; step.specFile = null; push() })
-    inspector.append(specArea)
+
+    if (stepMode !== 'barrier') {
+      appendModelFields(inspector, step, sc, stepMode === 'worker')
+      if (stepMode === 'agent') {
+        appendPromptFields(stepKey, step)
+      }
+    }
     inspector.append(field('deps (через запятую)', step.deps.join(', '), (v) => {
       step.deps = v.split(',').map((s) => s.trim()).filter(Boolean)
       push()
@@ -1120,14 +1457,19 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
   function fitView(): void {
     const points = Object.values(graph.layout)
     if (points.length === 0) return
+    const hasReject = graph.steps.some((s) => Boolean(s.onReject))
+    const minX = Math.min(...points.map((p) => p.x)) - (hasReject ? 76 : 0)
+    const minY = Math.min(...points.map((p) => p.y))
     const maxX = Math.max(...points.map((p) => p.x)) + NODE_W
     const maxY = Math.max(...points.map((p) => p.y)) + NODE_H
     const rect = svg.getBoundingClientRect()
-    const w = Math.max(200, rect.width - 30)
-    const h = Math.max(200, rect.height - 30)
-    view.k = Math.min(1, w / maxX, h / maxY)
-    view.x = 15
-    view.y = 15
+    const w = Math.max(200, rect.width - 40)
+    const h = Math.max(200, rect.height - 40)
+    const spanW = Math.max(1, maxX - minX)
+    const spanH = Math.max(1, maxY - minY)
+    view.k = Math.min(1, w / spanW, h / spanH)
+    view.x = Math.round(20 - minX * view.k)
+    view.y = Math.round(20 - minY * view.k)
   }
 
   function beginNodeDrag(e: PointerEvent, id: string): void {
@@ -1207,7 +1549,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     }
     if ((e.key === 'Delete' || e.key === 'Backspace') && selection) {
       const target = e.target as HTMLElement
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return
       e.preventDefault()
       removeSelected()
     }
@@ -1233,6 +1575,7 @@ export function createEditor(doc: EditorSession<WfGraph>): void {
     selection = null
     ensureLayout()
     render()
+    void loadSpecialists()
   })
   window.addEventListener('resize', () => render())
 }

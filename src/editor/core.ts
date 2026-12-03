@@ -15,8 +15,8 @@ export type WfGraph = {
   raw: string
 }
 
-export const NODE_W = 190
-export const NODE_H = 68
+export const NODE_W = 264
+export const NODE_H = 74
 /** Horizontal distance from a parent block to its sub-step blocks. */
 export const SUB_GAP_X = 70
 

@@ -73,12 +73,15 @@
       button.btn.primary { background: var(--orca-accent); border-color: var(--orca-accent); color: #fff; }
       button.btn.ghost { border-color: transparent; background: none; padding: 3px 6px; }
       button.btn.mini { padding: 2px 8px; font-size: 11px; }
-      input, select {
+      input, select, textarea {
         font: inherit; color: var(--orca-foreground); background: var(--orca-input);
         border: 1px solid var(--orca-border); border-radius: 6px; padding: 4px 7px; width: 100%;
         height: 28px; box-sizing: border-box;
       }
-      input:focus, select:focus { outline: 1.5px solid var(--orca-accent); outline-offset: -1px; }
+      textarea {
+        height: auto; min-height: 76px; padding: 6px 7px; resize: vertical; line-height: 1.4;
+      }
+      input:focus, select:focus, textarea:focus { outline: 1.5px solid var(--orca-accent); outline-offset: -1px; }
       label.f { display: block; margin: 7px 0 0; }
       label.f > span { display: block; font-size: 10.5px; color: var(--orca-muted-foreground); margin: 0 0 3px 1px; }
       .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
@@ -261,7 +264,7 @@
         tplSource: 'project', templates: null, tplId: null, tplFellBack: false,
         newTplOpen: false, newTplTitle: '', newTplId: '', newTplIdManual: false, newTplBasedOn: '',
         history: null,             // все раны для вкладки Run history
-        objective: '', baseBranch: '', worktreeName: '', branch: '', context: '', ctxSessions: undefined, ctxPicked: [], ctxCustom: false, ctxFilter: '',
+        objective: '', description: '', baseBranch: '', worktreeName: '', branch: '', ctxSessions: undefined, ctxPicked: [], ctxFilter: '',
         agent: 'claude', model: '', effort: '', worktree: '', raiseModel: '', models: undefined, modelOpen: false, agentOpen: false,
         startFor: null,           // task id with the start form open
         openStep: {},            // task ids expanded: gate, report, retry live inside the step (несколько одновременно)
@@ -284,7 +287,7 @@
       const PERSIST = {
         tab: (v) => ['runs', 'templates', 'history', 'settings'].includes(v),
         runId: () => true, tplSource: (v) => ['library', 'project'].includes(v),
-        tplId: () => true, objective: () => true, baseBranch: () => true, worktreeName: () => true, branch: () => true, context: () => true, ctxPicked: () => true, raiseModel: () => true,
+        tplId: () => true, objective: () => true, description: () => true, baseBranch: () => true, worktreeName: () => true, branch: () => true, ctxPicked: () => true, raiseModel: () => true,
         agent: () => true, model: () => true, effort: () => true, worktree: () => true
       }
       const remember = async (key, value) => {
@@ -530,6 +533,7 @@
             source: S.tplFellBack ? 'library' : S.tplSource,
             projectPath: S.project?.path ?? null,
             templateId: tpl.id, objective: S.objective.trim(),
+            description: S.description.trim() === '' ? null : S.description.trim(),
             baseBranch: S.baseBranch.trim() === '' ? null : S.baseBranch.trim(),
             branch: S.branch.trim() === '' ? null : S.branch.trim(),
             context: ctxValue(),
@@ -629,8 +633,12 @@
       async function saveSettings() {
         setBusy('сохранение настроек')
         try {
+          const mode = S.cfg.sidebarStatusMode || (S.cfg.sidebarStatus === false ? 'off' : 'workspace')
           const saved = await req('settings.save', {
-            libraryDir: S.cfg.libraryDir, refreshMs: Number(S.cfg.refreshMs) || 10000, defaultAgent: S.cfg.defaultAgent
+            libraryDir: S.cfg.libraryDir,
+            refreshMs: Number(S.cfg.refreshMs) || 10000,
+            defaultAgent: S.cfg.defaultAgent,
+            sidebarStatusMode: mode
           })
           S.cfg = { ...S.cfg, ...saved }
           setNotice('настройки сохранены')
@@ -691,7 +699,6 @@
             'agent-pick': () => { S.agent = arg; void remember('agent', arg); render() },
             'model-pick': () => { S.raiseModel = arg; void remember('raiseModel', arg); render() },
             'ctx-toggle': () => {
-              if (arg === 'custom') { S.ctxCustom = !S.ctxCustom; render(); return }
               const i = Number(arg)
               const at = S.ctxPicked.indexOf(i)
               if (at >= 0) S.ctxPicked.splice(at, 1); else S.ctxPicked.push(i)
@@ -826,6 +833,11 @@
               S.newTplIdManual = node.value.trim() !== ''
               return
             }
+            if (key.startsWith('cfg.') && S.cfg) {
+              const prop = key.slice(4)
+              S.cfg[prop] = node.type === 'checkbox' ? !!node.checked : node.value
+              return
+            }
             void remember(key, node.type === 'number' ? node.value : node.value)
           }
           node.oninput = handler
@@ -843,6 +855,10 @@
         document.querySelectorAll('[data-bind-select]').forEach((node) => {
           node.onchange = async () => {
             const key = node.dataset.bindSelect
+            if (key.startsWith('cfg.') && S.cfg) {
+              S.cfg[key.slice(4)] = node.value
+              return
+            }
             // сам выбранный элемент обязан влиять на текущий рендер сразу,
             // а не только после перезагрузки панели (помнили в storage, но S не трогали)
             if (key in S) S[key] = node.value
@@ -1206,12 +1222,9 @@
       }
 
       // ---- templates view
-      // Итоговый контекст для рана: выбранные доноры (по одному указанию на строку)
-      // + своё указание; без выбранных доноров своё остаётся самостоятельным контекстом.
+      // Итоговый контекст от доноров (по одному указанию на строку).
       function ctxValue() {
         const donors = (S.ctxPicked || []).map((i) => (S.ctxSessions || [])[i]).filter(Boolean).map((o) => o.value)
-        const own = S.context.trim()
-        if (S.ctxCustom && own !== '') donors.push(own)
         const joined = donors.join('\n')
         return joined === '' ? null : joined
       }
@@ -1325,7 +1338,8 @@
             </div>
             ${preview}</div>` +
           `<div class="card"><h2>Поднять Run</h2>
-            <label class="f"><span>заголовок (опц.) — координатор всегда уточнит цель, описание и скоуп в чате</span><input data-bind="objective" value="${esc(S.objective)}" placeholder="имя задачи, например «Momento: партнёрская авторизация»"/></label>
+            <label class="f"><span>заголовок (опц.) — короткое имя рана</span><input data-bind="objective" value="${esc(S.objective)}" placeholder="например, «Выбор мастера на экране записи»"/></label>
+            <label class="f" title="Постановка задачи, требования, ссылки на Figma/доки, ограничения — попадёт координатору и в задачу; пусто — координатор сам уточнит в чате"><span>описание задачи / контекст (опц.)</span><textarea data-bind="description" rows="4" placeholder="Что делаем, требования, ссылки на Figma/доки, ограничения… (пусто — координатор сам расспросит в чате)">${esc(S.description)}</textarea></label>
             <div class="grid2">
               <label class="f"><span>base branch (опц.)</span><input data-bind="baseBranch" value="${esc(S.baseBranch)}" placeholder="master"/></label>
               <label class="f"><span>имя ворктри</span><input data-bind="worktreeName" value="${esc(S.worktreeName)}" placeholder="feature-x"/></label>
@@ -1336,13 +1350,9 @@
 ${!S.ctxOpen && S.ctxPicked.length > 0 ? `              <div class="ctxchips">${S.ctxPicked.map((i) => (S.ctxSessions || [])[i]).filter(Boolean).map((o) => `<span class="chip ctxchip" data-act="ctx-toggle:${S.ctxSessions.indexOf(o)}" title="клик — убрать">${o.kind === 'run' ? '📁' : '💬'} ${esc(o.label.split('·')[0].trim())} ✕</span>`).join('')}</div>` : ''}
 ${S.ctxOpen ? `              <div class="ctxlist">
                 <input class="ctxsearch" placeholder="поиск по сессиям…" value="${esc(S.ctxFilter || '')}"/>
-                ${(S.ctxSessions || []).map((o, i) => `<div class="ctxrow${S.ctxPicked.includes(i) ? ' on' : ''}" data-act="ctx-toggle:${i}"><span class="cb">${S.ctxPicked.includes(i) ? '☑' : '☐'}</span> ${o.kind === 'run' ? '📁' : '💬'} ${esc(o.label)}</div>`).join('')}
-                <div class="ctxrow${S.ctxCustom ? ' on' : ''}" data-act="ctx-toggle:custom"><span class="cb">${S.ctxCustom ? '☑' : '☐'}</span> ✏️ своё указание…</div>
+                ${(S.ctxSessions || []).map((o, i) => `<div class="ctxrow${S.ctxPicked.includes(i) ? ' on' : ''}" data-act="ctx-toggle:${i}"><span class="cb">${S.ctxPicked.includes(i) ? '☑' : '☐'}</span> ${o.kind === 'run' ? '📁' : '💬'} ${esc(o.label)}</div>`).join('') || '<div class="ctxrow" style="cursor:default">нет прошлых ранов или сессий</div>'}
               </div>` : ''}
             </div>
-${S.ctxCustom
-  ? `<label class="f" title="Дополнение к выбранным донорам — файлы/пути/пояснения"><span>контекст — своё указание</span><input data-bind="context" value="${esc(S.context)}" placeholder="openspec/changes/momento-release-backend-prep, .orca/plan.md"/></label>`
-  : ''}
             <div class="f ctxfield" title="Агент по умолчанию для шагов без явного agent в карточке">
               <div class="ctxtrigger" data-act="agent-open">агент по умолчанию — ${esc(S.agent || 'claude')} ${S.agentOpen ? '▾' : '▸'}</div>
 ${S.agentOpen ? `              <div class="ctxlist">
@@ -1434,6 +1444,14 @@ ${S.modelOpen ? `              <div class="ctxlist">
             <label class="f" title="как часто воркер перечитывает ран (2000–120000)"><span>Опрос ранов, мс</span><input type="number" data-bind="cfg.refreshMs" value="${esc(S.cfg.refreshMs)}"/></label>
             <label class="f"><span>Агент по умолчанию</span><input data-bind="cfg.defaultAgent" value="${esc(S.cfg.defaultAgent)}"/></label>
           </div>
+          <label class="f" style="margin-top:8px" title="Добавляет статус к названию ворктри в левом меню Orca">
+            <span>Статус в названии ворктри (левое меню)</span>
+            <select data-bind-select="cfg.sidebarStatusMode">
+              <option value="workspace"${(S.cfg.sidebarStatusMode ?? 'workspace') === 'workspace' ? ' selected' : ''}>Статус Orca (Move to Status)</option>
+              <option value="run"${S.cfg.sidebarStatusMode === 'run' ? ' selected' : ''}>Шаг пайплайна Workflow</option>
+              <option value="off"${S.cfg.sidebarStatusMode === 'off' ? ' selected' : ''}>Не показывать</option>
+            </select>
+          </label>
           <div class="rowline" style="margin-top:9px"><button class="btn primary" data-act="save-cfg">Сохранить</button></div></div>
         <div class="card"><h2>Мост</h2>
           <div class="kv">
@@ -1464,7 +1482,39 @@ ${S.modelOpen ? `              <div class="ctxlist">
         })
         try {
           orca.plugin.on('state.changed', () => { if (S.tab === 'runs') void loadState() })
-          orca.plugin.on('job.progress', (p) => { if (p && p.job) { S.job = p.job; render() } })
+          orca.plugin.on('job.progress', (p) => {
+            if (!p || !p.job) return
+            S.job = p.job
+            render()
+            if (p.job.status === 'done' && p.job.runId && S.runId !== p.job.runId) {
+              S.runId = p.job.runId
+              S.tab = 'runs'
+              void orca.storage.set('html.runId', S.runId).catch(() => {})
+              void orca.storage.set('html.tab', 'runs').catch(() => {})
+              S.job = null
+              void loadRuns().then(() => loadState())
+            }
+          })
+          orca.plugin.on('prefill.applied', (p) => {
+            if (!p || typeof p !== 'object') return
+            S.tab = 'templates'
+            if (p.source === 'library' || p.source === 'project') {
+              S.tplSource = p.source
+              S.tplFellBack = false
+            }
+            if (typeof p.templateId === 'string' && p.templateId !== '') S.tplId = p.templateId
+            if (typeof p.objective === 'string') S.objective = p.objective
+            if (typeof p.description === 'string') S.description = p.description
+            else if (typeof p.context === 'string') S.description = p.context
+            if (typeof p.worktreeName === 'string') S.worktreeName = p.worktreeName
+            if (typeof p.baseBranch === 'string') S.baseBranch = p.baseBranch
+            if (typeof p.branch === 'string') S.branch = p.branch
+            if (typeof p.agent === 'string' && p.agent !== '') S.agent = p.agent
+            S.notice = 'Данные переданы из внешнего плагина — проверь параметры и нажми «Поднять Run»'
+            S.templates = null
+            void loadTemplates()
+            render()
+          })
           // The editor changed a template: swap it in, no bridge, no re-reading.
           orca.plugin.on('templates.changed', (p) => {
             if (!p || !p.template || !S.project || p.projectPath !== S.project.path) return

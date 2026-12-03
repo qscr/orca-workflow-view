@@ -2,7 +2,23 @@
 // template materialization. Runs for as long as the plugin is enabled (it owns a status
 // bar item), polls a light refresh, and pushes 'state.changed' to open panels.
 import { Bridge, BridgeError, expandHome, shellPath, sleep } from './bridge'
+import {
+  startWorkflowIpcServer,
+  type WorkflowIpcInstantiateInput,
+  type WorkflowIpcPrefillInput,
+  type WorkflowIpcServerHandle,
+  type WorkflowIpcTemplateSummary
+} from './ipc'
 import type { WfGate, WfJob, WfRun, WfSnapshot, WfSpecialist, WfStep, WfTask, WfTemplate, WfWorker } from './protocol'
+import {
+  formatSidebarName,
+  formatWorkspaceStatusBadge,
+  stripSidebarStatus,
+  summarizeRunStatus,
+  type OrcaWorkspaceStatusDef,
+  type SidebarStatusMode,
+  type SidebarTaskRow
+} from './sidebar'
 import { applyPlaceholders, materialize, parseTemplate, rechecksDue, topoUnits } from './workflow'
 import { parseYaml, type YamlValue } from './yaml'
 import { homedir } from 'node:os'
@@ -73,9 +89,16 @@ function field(record: Record<string, unknown>, ...names: string[]): unknown {
 
 let stopTimer: (() => void) | null = null
 let activeBridge: Bridge | null = null
+let activeIpcServer: WorkflowIpcServerHandle | null = null
 
 /** Test seam: the agent boot wait before verifying the coordinator terminal. */
 export const coordLaunch = { bootWaitMs: 8_000 }
+
+/** Test seam: local Unix-socket IPC bridge for companion Orca plugins. */
+export const ipcServerConfig: { enabled: boolean; socketPath: string | null } = {
+  enabled: true,
+  socketPath: null
+}
 
 export default function activate(orca: OrcaWorkerApi): void {
   const bridge = new Bridge(orca)
@@ -117,7 +140,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function listRuns(): Promise<WfRun[]> {
-    const result = await cli<{ runs?: unknown } | unknown[]>('orca orchestration run-list --limit 20 --json')
+    const result = await cli<{ runs?: unknown } | unknown[]>('orca orchestration run-list --limit 60 --json')
     const rows: Record<string, unknown>[] = Array.isArray(result)
       ? (result as Record<string, unknown>[])
       : asArray<Record<string, unknown>>(result.runs)
@@ -472,6 +495,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
       }
       await updateStatusBar(snap)
+      void syncSidebarStatuses().catch(() => undefined)
       // Auto-pilot: drive the pipeline forward off the same snapshot.
       if (runId) void autopilot(runId, snap).catch((error) => orca.log(`autopilot: ${message(error)}`))
     } finally {
@@ -860,7 +884,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     objective: string,
     worktreeName: string,
     projectPath: string | null,
-    context: string | null = null
+    context: string | null = null,
+    description: string | null = null
   ): string {
     const flow = template.steps
       .map((step, i) => {
@@ -876,7 +901,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           step.model ? `модель ${step.model}` : null,
           step.model && step.effort ? `effort ${step.effort}` : null,
           step.swarm?.enabled
-            ? `РОЙ (параллельные инстансы воркера шага, до ${step.swarm.limit ?? 'скольких потребуется'}): задачу шага НЕ запускай как единственную. Раздели работу по плану на НЕЗАВИСИМЫЕ части по разным файлам/модулям (пересекаются — делай эти части последовательно). На каждую часть: task-create --spec '<СПЕКА ЗАДАЧИ ШАГА ДОСЛОВНО (узнай её: orca orchestration dispatch-show --task <task шага> — поле spec; это текст карточки воркера: роль, границы, верификация) + в конце допиши раздел «ЧАСТЬ РАБОТЫ: <конкретика части>»>' --task-title "<шаг>#k <часть>" --deps <deps шага> --parent <task шага>; затем стартуй ВСЕ части сразу (worker-start --task каждой, --worktree name:${worktreeName}) — это разные задачи, движок исполняет их одновременно. Собери отчёты всех частей (worker-read), после завершения ВСЕХ закрой задачу шага: task-update --id <task шага> --status completed --result <сводка по частям>. Часть одна — обычный запуск задачи шага.`
+            ? `РОЙ (параллельные инстансы воркера шага, до ${step.swarm.limit ?? 'скольких потребуется'}): задачу шага НЕ запускай как единственную. Раздели работу по плану на НЕЗАВИСИМЫЕ части по разным файлам/модулям (пересекаются — делай эти части последовательно). На каждую часть: task-create --spec '<СПЕКА ЗАДАЧИ ШАГА ДОСЛОВНО (узнай её: orca orchestration dispatch-show --task <task шага> — поле spec; это текст карточки воркера: роль, границы, верификация) + в конце допиши раздел «ЧАСТЬ РАБОТЫ: <конкретика части>»>' --task-title "<шаг>#k <часть>" --deps <deps шага> --parent <task шага>; затем стартуй ВСЕ части сразу (worker-start --task каждой, --worktree current) — это разные задачи, движок исполняет их одновременно. Собери отчёты всех частей (worker-read), после завершения ВСЕХ закрой задачу шага: task-update --id <task шага> --status completed --result <сводка по частям>. Часть одна — обычный запуск задачи шага.`
             : null,
           (step.fallback ?? []).length > 0 ? `fallback: ${step.fallback.join(' → ')}` : null,
           step.gate
@@ -920,22 +945,30 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       .join('\n')
     const trimmed = objective.trim()
+    const descTrimmed = (description ?? '').trim()
     const kickoff = [
       trimmed === ''
         ? 'Заголовок от человека: не задан.'
-        : `Заголовок от человека (не постановка, только имя задачи): «${trimmed}».`,
+        : `Заголовок от человека (имя задачи): «${trimmed}».`,
+      ...(descTrimmed !== ''
+        ? [
+            'ПОСТАНОВКА ЗАДАЧИ ОТ ЧЕЛОВЕКА (передана при запуске):',
+            descTrimmed,
+            'Опирайся на эту постановку как на данность; то, что в ней уже указано, не переспрашивай — уточняй только реальные пробелы или подтверди понимание одним коротким сообщением.'
+          ]
+        : []),
       'ТВОЙ ПЕРВЫЙ ХОД — ВСЕГДА уточнение, даже при полном заголовке. Одним сообщением в этом чате:',
       '1) перескажи своё понимание (цель, описание);',
       '2) задай вопросы по пробелам: что именно делаем, зачем/для кого, границы (что НЕ делаем), критерии готовности;',
       '3) предложи план первого шага.',
-      'Если всё очевидно из заголовка — всё равно перескажи понимание и спроси подтверждения одним сообщением; после «да»/уточнений веди флоу.'
+      'Если всё очевидно из постановки — всё равно кратко перескажи понимание и спроси подтверждения одним сообщением; после «да»/уточнений веди флоу.'
     ].join('\n')
     return [
       `Ты координатор рана ${runId}.`,
       kickoff,
       'ПОЛНОЕ описание задачи (из затравки + интервью) пересылай планировщику при старте: сразу после worker-start отправь его в его диспетчер — orca orchestration send --to dispatch:<dispatch_id> --body <полное описание> --json. Воркеры получают затравку в своей задаче; полный текст идёт от тебя.',
       'Бриф сохранён в .orca/coordinator-brief.md ворктри рана — потерял контекст, перечитай его.',
-      `Репозиторий: ${projectPath ?? 'см. воркспейс'}. Ворктри воркеров: name:${worktreeName}.`,
+      `Репозиторий: ${projectPath ?? 'см. воркспейс'}. Ворктри воркеров: current (${worktreeName}).`,
       ...(context && context.trim() !== ''
         ? [`КОНТЕКСТ ОТ ПРЕДЫДУЩЕЙ РАБОТЫ (передал человек): ${context.trim()}. Первым делом прочитай перечисленные артефакты (отчёты, план, openspec-изменение, файлы) и используй их факты как данность; то, что в них зафиксировано, не переспрашивай — уточняй только пробелы, которых там нет.`]
         : []),
@@ -945,7 +978,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       '',
       'Действия:',
       `1. Немедленно: orca orchestration run-use --id ${runId} --json`,
-      `2. orca orchestration task-list --run ${runId} --json — стартуй готовые шаги (worker-start --task <id> --worktree name:${worktreeName} --agent <agent> [--model <model>] [--effort <effort>] --json — ОБЯЗАТЕЛЬНО передавай --model и --effort, если они указаны у шага/подшага). Если у шага указан fallback (например «antigravity:claude-opus-5-5» или «codex») и основная попытка упала с ошибкой/квотой — перезапусти шаг на fallback (формат agent:model → --agent <agent> --model <model> --effort high). Подшаг (строка «•») принадлежит своему шагу — его фаза отсчитывается от ЭТОГО шага, не от соседних. Получил task_not_startable — значит рано: зависимости не закрыты, вернись позже. Не перетасовывай порядок сам.`,
+      `2. orca orchestration task-list --run ${runId} --json — стартуй готовые шаги (worker-start --task <id> --worktree current --agent <agent> [--model <model>] [--effort <effort>] --json — ОБЯЗАТЕЛЬНО передавай --model и --effort, если они указаны у шага/подшага). Если у шага указан fallback (например «antigravity:claude-opus-5-5» или «codex») и основная попытка упала с ошибкой/квотой — перезапусти шаг на fallback (формат agent:model → --agent <agent> --model <model> --effort high). Подшаг (строка «•») принадлежит своему шагу — его фаза отсчитывается от ЭТОГО шага, не от соседних. Получил task_not_startable — значит рано: зависимости не закрыты, вернись позже. Не перетасовывай порядок сам.`,
       '3. Отчёты завершившихся — worker-read; строка VERDICT: approve | request-changes в отчёте ревью управляет циклами доработки. Цикл доработки = ПЕРЕЗАПУСК целевого шага: task-update --id <task> --status pending, затем worker-start заново (замечания ревью передай в --prompt-файле или сообщением в диспетчер). СВОИ задачи (task-create) НЕ создавай — раунды считает движок, всё нужное уже в задачах шаблона.',
       '3a. Контейнер проверок (шаг без воркера): итог блока — отчёты всех запущенных проверок. request-changes или падение ЛЮБОЙ запущенной проверки = блок реджектнут: перезапусти on_reject-цель блока, собрав замечания ВСЕХ отклонивших проверок в один раунд (не по одному на проверку); после доработки перезапусти только отклонившие/падавшие проверки — одобрившие не дублируй.',
       '3b. task-create разрешён ТОЛЬКО в двух случаях: (1) рой-части шага с РОЙ (рецепт выше); (2) RUN-подшаги, которые воркер явно запросил строками «RUN: …» в отчёте. ВСЁ остальное — перезапуск существующей задачи: task-update --id <task> --status pending, затем worker-start (замечания передай сообщением в диспетчер). Под запретом в частности: повтор проверки, доработка после ревью, упавшие тесты, fixup, «dev followup», доводка перед коммитом, «ещё чуть-чуть» — для каждой такой работы в шаблоне ЕСТЬ шаг, используй его. Лишняя задача выпадает из шаблона, уезжает в конец плана, теряет вердикт-историю и захламляет план. Сомневаешься, создавать ли задачу — значит НЕ создавать: ищи шаг шаблона.',
@@ -1034,6 +1067,182 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   }
 
+  async function resolveSidebarMode(): Promise<SidebarStatusMode> {
+    const mode = await orca.settings.get('sidebarStatusMode')
+    if (mode === 'workspace' || mode === 'run' || mode === 'off') return mode
+    const legacy = await orca.settings.get('sidebarStatus')
+    return legacy === false ? 'off' : 'workspace'
+  }
+
+  /** Читает пользовательские статусы Orca (Move to Status) из profile-state.db. */
+  async function loadWorkspaceStatusDefs(): Promise<OrcaWorkspaceStatusDef[]> {
+    try {
+      const db = `${homedir()}/Library/Application Support/orca/profiles/local-default/profile-state.db`
+      if (!existsSync(db)) return []
+      const raw = await bridge.run(
+        `sqlite3 -list ${shellQuote(db)} "SELECT payload FROM profile_state_documents WHERE domain='ui';"`
+      )
+      const parsed = JSON.parse(extractJson(raw)) as { workspaceStatuses?: unknown }
+      if (!Array.isArray(parsed.workspaceStatuses)) return []
+      return parsed.workspaceStatuses
+        .filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null && typeof (x as { id?: unknown }).id === 'string')
+        .map((x) => ({
+          id: String(x.id),
+          label: typeof x.label === 'string' && x.label.trim() !== '' ? x.label.trim() : String(x.id),
+          color: typeof x.color === 'string' ? x.color : undefined,
+          icon: typeof x.icon === 'string' ? x.icon : undefined
+        }))
+    } catch {
+      return []
+    }
+  }
+
+  let sidebarSyncing = false
+  /** Синхронизирует статусы в названиях ворктри левого меню Orca (через workspace.rename). */
+  async function syncSidebarStatuses(): Promise<void> {
+    if (sidebarSyncing || stopped) return
+    if (typeof orca.host.has === 'function' && !orca.host.has('workspace.rename')) return
+    sidebarSyncing = true
+    try {
+      const mode = await resolveSidebarMode()
+      const wsResp = await orca.host
+        .call<{ workspaces?: Array<{ id: string; kind: string; name: string; path: string }> }>('workspace.list', undefined)
+        .catch(() => null)
+      const worktrees = (wsResp?.workspaces ?? []).filter((w) => w.kind === 'worktree' && w.path)
+      if (worktrees.length === 0) return
+
+      if (mode === 'off') {
+        for (const ws of worktrees) {
+          const clean = stripSidebarStatus(ws.name)
+          if (clean !== '' && clean !== ws.name) {
+            await orca.host.call('workspace.rename', { workspaceId: ws.id, name: clean }).catch(() => undefined)
+          }
+        }
+        return
+      }
+
+      if (mode === 'workspace') {
+        const [wtResp, defs] = await Promise.all([
+          bridge
+            .json<{ result?: { worktrees?: Array<{ path?: string; workspaceStatus?: string; isMainWorktree?: boolean }> } }>(
+              'orca worktree list --json'
+            )
+            .catch(() => null),
+          loadWorkspaceStatusDefs()
+        ])
+        const byPath = new Map<string, { status: string | null; isMain: boolean }>()
+        for (const wt of wtResp?.result?.worktrees ?? []) {
+          if (!wt.path) continue
+          byPath.set(wt.path, { status: wt.workspaceStatus ?? null, isMain: Boolean(wt.isMainWorktree) })
+        }
+        for (const ws of worktrees) {
+          const info = byPath.get(ws.path)
+          if (!info) continue
+          if (info.isMain) {
+            const clean = stripSidebarStatus(ws.name)
+            if (clean !== '' && clean !== ws.name) {
+              await orca.host.call('workspace.rename', { workspaceId: ws.id, name: clean }).catch(() => undefined)
+            }
+            continue
+          }
+          const badge = formatWorkspaceStatusBadge(info.status, defs)
+          if (!badge) continue
+          const desired = formatSidebarName(ws.name, badge)
+          if (desired !== ws.name) {
+            await orca.host.call('workspace.rename', { workspaceId: ws.id, name: desired }).catch(() => undefined)
+          }
+        }
+        return
+      }
+
+      const runs = await listRuns().catch(() => [] as WfRun[])
+      // Сопоставляем каждому ворктри самый актуальный его ран (живые воркеры → координатор → свежесть).
+      const bestByPath = new Map<string, WfRun>()
+      for (const run of runs) {
+        if (!run.worktreePath) continue
+        const prev = bestByPath.get(run.worktreePath)
+        if (!prev) {
+          bestByPath.set(run.worktreePath, run)
+          continue
+        }
+        const prevScore = ((prev.liveWorkers ?? 0) > 0 ? 4 : 0) + (prev.hasCoordinator ? 2 : 0)
+        const nextScore = ((run.liveWorkers ?? 0) > 0 ? 4 : 0) + (run.hasCoordinator ? 2 : 0)
+        if (nextScore > prevScore || (nextScore === prevScore && (run.createdAt ?? '').localeCompare(prev.createdAt ?? '') > 0)) {
+          bestByPath.set(run.worktreePath, run)
+        }
+      }
+
+      const matched: Array<{ ws: { id: string; name: string; path: string }; run: WfRun }> = []
+      for (const ws of worktrees) {
+        const run = bestByPath.get(ws.path)
+        if (run) {
+          matched.push({ ws, run })
+        } else {
+          // Ран удалили — снимаем наш суффикс статуса, если он остался на ворктри.
+          const clean = stripSidebarStatus(ws.name)
+          if (clean !== '' && clean !== ws.name) {
+            await orca.host.call('workspace.rename', { workspaceId: ws.id, name: clean }).catch(() => undefined)
+          }
+        }
+      }
+      if (matched.length === 0) return
+
+      const db = `${homedir()}/Library/Application Support/orca/orchestration.db`
+      const inList = matched.map(({ run }) => `'${run.runId.replace(/'/g, '')}'`).join(',')
+      const tasksOut = await bridge.run(
+        `sqlite3 ${shellQuote(db)} "SELECT run_id, id, status, deps, replace(replace(COALESCE(task_title, display_name, ''), char(10), ' '), '|', ' ') FROM tasks WHERE run_id IN (${inList}) ORDER BY created_at ASC;"`
+      )
+      const gatesOut = await bridge.run(
+        `sqlite3 ${shellQuote(db)} "SELECT run_id, task_id FROM decision_gates WHERE status = 'pending' AND run_id IN (${inList});"`
+      )
+
+      const tasksByRun = new Map<string, SidebarTaskRow[]>()
+      for (const line of tasksOut.split('\n')) {
+        if (!line.trim()) continue
+        const parts = line.split('|')
+        if (parts.length < 5) continue
+        const runId = parts[0].trim()
+        const id = parts[1].trim()
+        const status = parts[2].trim()
+        const deps = stringList(parts[3].trim())
+        const title = parts.slice(4).join('|').trim()
+        const list = tasksByRun.get(runId) ?? []
+        list.push({ id, title, status, deps })
+        tasksByRun.set(runId, list)
+      }
+
+      const gatesByRun = new Map<string, Set<string>>()
+      for (const line of gatesOut.split('\n')) {
+        if (!line.trim()) continue
+        const bar = line.indexOf('|')
+        if (bar <= 0) continue
+        const runId = line.slice(0, bar).trim()
+        const taskId = line.slice(bar + 1).trim()
+        const set = gatesByRun.get(runId) ?? new Set<string>()
+        set.add(taskId)
+        gatesByRun.set(runId, set)
+      }
+
+      for (const { ws, run } of matched) {
+        const rows = tasksByRun.get(run.runId) ?? []
+        const auto = await storageGet<{ optionals?: Record<string, unknown>; tasks?: Record<string, { order?: number }> }>(`auto.${run.runId}`)
+        const optIds = new Set(auto?.optionals && typeof auto.optionals === 'object' ? Object.keys(auto.optionals) : [])
+        // Сортируем задачи по порядку шаблона, чтобы статус выбирался стабильно.
+        if (auto?.tasks && typeof auto.tasks === 'object') {
+          rows.sort((a, b) => (auto.tasks?.[a.id]?.order ?? 999) - (auto.tasks?.[b.id]?.order ?? 999))
+        }
+        const summary = summarizeRunStatus(rows, gatesByRun.get(run.runId) ?? new Set(), optIds)
+        if (!summary) continue
+        const desired = formatSidebarName(ws.name, summary.badge)
+        if (desired !== ws.name) {
+          await orca.host.call('workspace.rename', { workspaceId: ws.id, name: desired }).catch(() => undefined)
+        }
+      }
+    } finally {
+      sidebarSyncing = false
+    }
+  }
+
   // The refresh loop reads the interval setting every cycle, so Settings changes apply at once.
   let stopped = false
   let wakeTimer: ReturnType<typeof setTimeout> | null = null
@@ -1042,8 +1251,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     wakeTimer = setTimeout(() => {
       wakeTimer = null
       void refresh()
+      void syncSidebarStatuses().catch(() => undefined)
     }, 1_000)
   }
+  const bootSidebarTimer = setTimeout(() => {
+    void syncSidebarStatuses().catch(() => undefined)
+  }, 1_500)
   const verdictFilling = new Set<string>()
   const eventsSub = orca.events.on('agent.status.changed', wakeSoon)
   // The bridge is pinned to the project's own workspace, so focus changes do not touch it —
@@ -1059,11 +1272,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       await new Promise((resolve) => setTimeout(resolve, ms))
       if (stopped) break
       await refresh()
+      await syncSidebarStatuses().catch(() => undefined)
     }
   }
   void loop()
   stopTimer = () => {
     stopped = true
+    clearTimeout(bootSidebarTimer)
     if (wakeTimer) clearTimeout(wakeTimer)
     eventsSub.dispose()
     workspaceSub.dispose()
@@ -1352,6 +1567,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     projectPath: string | null
     templateId: string
     objective: string
+    /** Подробное описание / промпт задачи от человека (уходит координатору и в {{objective}}). */
+    description?: string | null
     baseBranch: string | null
     worktreeName: string
     agent: string
@@ -1378,23 +1595,37 @@ export default function activate(orca: OrcaWorkerApi): void {
     void (async () => {
       try {
         const objectiveSeed = input.objective.trim()
+        const descriptionSeed = (input.description ?? '').trim()
+        const combinedObjective =
+          objectiveSeed !== '' && descriptionSeed !== ''
+            ? `${objectiveSeed}\n\n${descriptionSeed}`
+            : objectiveSeed !== ''
+              ? objectiveSeed
+              : descriptionSeed
+        const runTitle =
+          objectiveSeed !== ''
+            ? objectiveSeed.split('\n')[0].slice(0, 120)
+            : descriptionSeed !== ''
+              ? descriptionSeed.split('\n')[0].slice(0, 120)
+              : template.title
         const vars: Record<string, string> = {
-          objective: objectiveSeed === '' ? 'Заголовок не задан; полную постановку передаст координатор после уточнения.' : objectiveSeed,
+          objective: combinedObjective === '' ? 'Заголовок не задан; полную постановку передаст координатор после уточнения.' : combinedObjective,
           repo: projectPath ?? '',
           base_branch: input.baseBranch ?? '',
           worktree: input.worktreeName
         }
         // Название рана — ровно то, что ввёл человек (первая строка, до 120 символов);
         // префикс титула шаблона убран — «development — …» не имел отношения к вводу.
-        // Пустой заголовок — fallback на титул шаблона.
+        // Пустой заголовок — fallback на первую строку описания или титул шаблона.
         const run = await cli<{ runId: string }>(
-          `orca orchestration run-create --objective ${shellQuote(objectiveSeed === '' ? template.title : objectiveSeed.split('\n')[0].slice(0, 120))} --json`
+          `orca orchestration run-create --objective ${shellQuote(runTitle)} --json`
         )
         // Which project this Run belongs to, so the panel can scope its Runs list.
         await orca.storage.set(`runmeta.${run.runId}`, {
           projectPath,
           templateId: template.id,
           objective: input.objective,
+          description: descriptionSeed === '' ? null : descriptionSeed,
           context: input.context ?? null,
           at: Date.now()
         })
@@ -1582,7 +1813,15 @@ export default function activate(orca: OrcaWorkerApi): void {
             ?? list.workspaces.find((w) => w.path.endsWith(`/${input.worktreeName}`))
           const home = runWorktree ?? list.workspaces.find((w) => w.path === projectPath) ?? list.workspaces[0]
           const coordinator = specialists.find((sp) => sp.slug === 'coordinator')
-          const brief = coordinatorBrief(run.runId, template, objectiveSeed, input.worktreeName, projectPath, input.context ?? null)
+          const brief = coordinatorBrief(
+            run.runId,
+            template,
+            objectiveSeed,
+            input.worktreeName,
+            projectPath,
+            input.context ?? null,
+            descriptionSeed === '' ? null : descriptionSeed
+          )
           // The brief lives as a file too: any session in the run's worktree can pick up the
           // coordinator role (run-use + read the brief) — the role is portable, not nailed
           // to the one session the plugin launched.
@@ -2299,10 +2538,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('settings.get', async () => {
     const library = await orca.settings.get('libraryDir')
     const agent = await orca.settings.get('defaultAgent')
+    const sidebarStatusMode = await resolveSidebarMode()
     return {
       libraryDir: typeof library === 'string' && library.trim() !== '' ? library.trim() : DEFAULT_LIBRARY,
       refreshMs: clampRefresh(await orca.settings.get('refreshMs')),
-      defaultAgent: typeof agent === 'string' && agent.trim() !== '' ? agent.trim() : 'claude'
+      defaultAgent: typeof agent === 'string' && agent.trim() !== '' ? agent.trim() : 'claude',
+      sidebarStatus: sidebarStatusMode !== 'off',
+      sidebarStatusMode
     }
   })
 
@@ -2313,6 +2555,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     await orca.settings.set('libraryDir', libraryDir)
     await orca.settings.set('refreshMs', refreshMs)
     await orca.settings.set('defaultAgent', defaultAgent)
+    if (input.sidebarStatusMode === 'workspace' || input.sidebarStatusMode === 'run' || input.sidebarStatusMode === 'off') {
+      await orca.settings.set('sidebarStatusMode', input.sidebarStatusMode)
+      await orca.settings.set('sidebarStatus', input.sidebarStatusMode !== 'off')
+      void syncSidebarStatuses().catch(() => undefined)
+      return { libraryDir, refreshMs, defaultAgent, sidebarStatus: input.sidebarStatusMode !== 'off', sidebarStatusMode: input.sidebarStatusMode }
+    }
+    if (typeof input.sidebarStatus === 'boolean') {
+      const mode: SidebarStatusMode = input.sidebarStatus ? 'workspace' : 'off'
+      await orca.settings.set('sidebarStatus', input.sidebarStatus)
+      await orca.settings.set('sidebarStatusMode', mode)
+      void syncSidebarStatuses().catch(() => undefined)
+      return { libraryDir, refreshMs, defaultAgent, sidebarStatus: input.sidebarStatus, sidebarStatusMode: mode }
+    }
     return { libraryDir, refreshMs, defaultAgent }
   })
 
@@ -2688,9 +2943,102 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { ok: true }
   })
 
+  // ---- local IPC bridge for companion Orca plugins (e.g., Flutter Annotator) -------------------
 
+  async function resolveDefaultAgent(): Promise<string> {
+    const agent = await orca.settings.get('defaultAgent').catch(() => null)
+    return typeof agent === 'string' && agent.trim() !== '' ? agent.trim() : 'claude'
+  }
 
+  function makeFallbackWorktreeName(objective: string): string {
+    const slug = objective
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32)
+    return slug || `wf-${Date.now().toString(36).slice(-5)}`
+  }
 
+  const shouldStartIpc =
+    ipcServerConfig.enabled && (ipcServerConfig.socketPath !== null || !process.env.NODE_TEST_CONTEXT)
+
+  if (shouldStartIpc) {
+    if (activeIpcServer) {
+      void activeIpcServer.close()
+      activeIpcServer = null
+    }
+    activeIpcServer = startWorkflowIpcServer(
+      {
+        async listTemplates(requestedProjectPath) {
+          const detected = requestedProjectPath ? null : await detectProject().catch(() => null)
+          const effectiveProjectPath = requestedProjectPath ?? detected?.path ?? null
+          const [projectTemplates, libraryTemplates, defaultAgent] = await Promise.all([
+            effectiveProjectPath ? listTemplates('project', effectiveProjectPath).catch(() => []) : Promise.resolve([]),
+            listTemplates('library', effectiveProjectPath).catch(() => []),
+            resolveDefaultAgent()
+          ])
+          const mapSummary = (tpl: WfTemplate): WorkflowIpcTemplateSummary => ({
+            id: tpl.id,
+            title: tpl.title,
+            source: tpl.source,
+            missingWorkers: tpl.missingWorkers ?? [],
+            error: tpl.error ?? null
+          })
+          return {
+            templates: [...projectTemplates.map(mapSummary), ...libraryTemplates.map(mapSummary)],
+            defaultAgent,
+            projectPath: effectiveProjectPath
+          }
+        },
+        async prefill(input: WorkflowIpcPrefillInput) {
+          everUsed = true
+          const writes: Promise<unknown>[] = [orca.storage.set('html.tab', 'templates').catch(() => undefined)]
+          if (input.source) writes.push(orca.storage.set('html.tplSource', input.source).catch(() => undefined))
+          if (input.templateId) writes.push(orca.storage.set('html.tplId', input.templateId).catch(() => undefined))
+          if (input.objective !== undefined) writes.push(orca.storage.set('html.objective', input.objective).catch(() => undefined))
+          const prefillDesc = input.description ?? input.context
+          if (prefillDesc !== undefined) writes.push(orca.storage.set('html.description', prefillDesc).catch(() => undefined))
+          if (input.worktreeName !== undefined) writes.push(orca.storage.set('html.worktreeName', input.worktreeName).catch(() => undefined))
+          if (input.baseBranch !== undefined) writes.push(orca.storage.set('html.baseBranch', input.baseBranch ?? '').catch(() => undefined))
+          if (input.branch !== undefined) writes.push(orca.storage.set('html.branch', input.branch ?? '').catch(() => undefined))
+          if (input.agent !== undefined) writes.push(orca.storage.set('html.agent', input.agent).catch(() => undefined))
+          await Promise.all(writes)
+          orca.panels.post('prefill.applied', input)
+          return { ok: true as const }
+        },
+        async instantiate(input: WorkflowIpcInstantiateInput) {
+          everUsed = true
+          const defaultAgent = await resolveDefaultAgent()
+          const worktreeName =
+            input.worktreeName && input.worktreeName.trim() !== ''
+              ? input.worktreeName.trim()
+              : makeFallbackWorktreeName(input.objective)
+          const jobId = await runInstantiate({
+            source: input.source ?? 'library',
+            projectPath: input.projectPath ?? null,
+            templateId: input.templateId,
+            objective: input.objective,
+            description: input.description ?? null,
+            baseBranch: input.baseBranch ?? null,
+            worktreeName,
+            branch: input.branch ?? null,
+            context: input.context ?? null,
+            agent: input.agent && input.agent.trim() !== '' ? input.agent.trim() : defaultAgent,
+            raiseModel: input.raiseModel ?? null
+          })
+          return { ok: true as const, jobId }
+        },
+        async getJob(jobId: string) {
+          const jobs = ((await storageGet<Record<string, WfJob>>('jobs')) ?? {}) as Record<string, WfJob>
+          return { job: jobs[jobId] ?? null }
+        }
+      },
+      {
+        socketPath: ipcServerConfig.socketPath ?? undefined,
+        onError: (err) => orca.log(`workflow ipc error: ${message(err)}`)
+      }
+    )
+  }
 }
 
 function message(error: unknown): string {
@@ -2701,6 +3049,8 @@ function message(error: unknown): string {
 export function deactivate(): void {
   stopTimer?.()
   stopTimer = null
+  void activeIpcServer?.close()
+  activeIpcServer = null
   void activeBridge?.reset()
   activeBridge = null
 }

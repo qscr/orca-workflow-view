@@ -84,6 +84,18 @@
         "title": "Auto-pilot: start ready steps, drive review loops (gates still stop for you)",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "sidebarStatus",
+        "title": "Show status in worktree display names in the left sidebar",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "sidebarStatusMode",
+        "title": "Sidebar status mode: workspace (Orca Move to Status), run (Workflow step), or off",
+        "type": "string",
+        "default": "workspace"
       }
     ]
   },
