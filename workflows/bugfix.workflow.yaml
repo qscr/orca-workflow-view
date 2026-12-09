@@ -1,38 +1,50 @@
-# Баг-фикс: диагноз → фикс → ревью → тесты → коммит. Гейт после диагноза —
-# человек подтверждает понимание бага до правок.
+# Баг-фикс: диагноз (мозги) → гейт → фикс (лошадка) + статанализ + проверка мозгами
+# → код-ревью (мозги) → тесты (лошадка) → финальная сверка + гейт → локальный коммит.
 id: bugfix
 title: 'Баг-фикс'
 steps:
   - id: diagnose
-    title: 'Диагноз'
+    title: 'Диагноз первопричины'
     worker: bug-investigator
     deps: []
     gate:
-      question: 'Диагноз верен, фиксируем так?'
+      question: 'Диагноз верен, чиним так?'
       options: [approve, request-changes]
     on_reject: { goto: diagnose, max_rounds: 3 }
+    sub:
+      - { id: code-research, title: 'Ресёрч по коду', worker: code-researcher, phase: before_start, optional: true }
+      - { id: live-repro, title: 'Live-воспроизведение на симуляторе', worker: ui-tester, phase: before_start, optional: true }
   - id: fix
     title: 'Фикс'
     worker: developer
     deps: [diagnose]
     sub:
-      - { id: stat-analyze, title: 'Статический анализ', worker: stat-analyzer, phase: before_end }
+      - { id: stat-analyze, title: 'Статический анализ и линтеры', worker: stat-analyzer, phase: before_end }
+      - { id: plan-diff-review, title: 'Проверка фикса мозгами (diff vs диагноз)', worker: plan-diff-reviewer, phase: before_end }
   - id: code-review
     title: 'Ревью кода'
     deps: [fix]
     on_reject: { goto: fix, max_rounds: 3 }
     sub:
-      - { id: backend-review, title: 'Ревью бекенда', worker: backend-reviewer, phase: parallel }
-      - { id: frontend-review, title: 'Ревью фронта', worker: frontend-reviewer, phase: parallel, optional: true }
+      - { id: core-code-review, title: 'Основное код-ревью', worker: code-reviewer, phase: parallel }
+      - { id: frontend-review, title: 'Ревью UI / фронтенда', worker: frontend-reviewer, phase: parallel, optional: true }
       - { id: security-review, title: 'Ревью безопасности', worker: security-reviewer, phase: parallel, optional: true }
   - id: tests
     title: 'Тесты'
     deps: [code-review]
     on_reject: { goto: fix, max_rounds: 3 }
     sub:
-      - { id: test-api, title: 'API/бэкенд', worker: api-tester, phase: parallel }
-      - { id: test-ui, title: 'Фронт/UI', worker: ui-tester, phase: parallel, optional: true }
-  - id: commit
-    title: 'Коммит'
-    worker: committer
+      - { id: test-suite, title: 'Прогон тестов проекта', worker: test-runner, phase: parallel }
+      - { id: test-ui, title: 'Live-проверка на симуляторе / UI-тесты', worker: ui-tester, phase: parallel, optional: true }
+  - id: pre-commit
+    title: 'Финальная сверка перед коммитом'
+    worker: pre-commit-verifier
     deps: [tests]
+    gate:
+      question: 'Фикс проверен. Делаем локальный коммит (или skip — оставить без коммита)?'
+      options: [approve, request-changes, skip]
+    on_reject: { goto: fix, max_rounds: 3 }
+  - id: commit
+    title: 'Локальный коммит'
+    worker: committer
+    deps: [pre-commit]

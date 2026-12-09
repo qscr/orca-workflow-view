@@ -246,6 +246,7 @@ async function withWorker(
     return canned(command)
   }
   main.coordLaunch.bootWaitMs = 5
+  main.libraryBootstrapConfig.enabled = false
   const worker = await mountWorker(main, { host })
   try {
     await fn(worker, host)
@@ -724,4 +725,45 @@ test('template.create создаёт шаблон в проекте, откры�
       /уже существует/,
       'существующий шаблон не перезаписывается'
     )
+  }))
+
+test('template.instantiate с worktreeMode=current поднимает ран в текущем worktree без worktree create', () =>
+  withWorker(async (worker, host) => {
+    const wtPath = '/Users/tester/orca/workspaces/biz.erp/momento'
+    const { jobId } = await worker.request('template.instantiate', {
+      source: 'library',
+      projectPath: '/Users/tester/PhpstormProjects/biz.erp',
+      templateId: 'demo',
+      objective: 'Фикс в текущем worktree',
+      baseBranch: null,
+      worktreeMode: 'current',
+      worktreePath: wtPath,
+      worktreeName: '',
+      agent: 'claude'
+    })
+    let job = null as null | { status: string; error: string | null }
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 50))
+      job = (await worker.request('job.get', { jobId })).job
+      if (job && job.status !== 'running') break
+    }
+    assert.ok(job, 'job записан')
+    assert.equal(job!.status, 'done', job!.error ?? '')
+    assert.equal(
+      spawned().filter((c) => c.includes('orca worktree create')).length,
+      0,
+      'новый worktree не создаётся'
+    )
+    assert.ok(
+      spawned().some((c) => c.includes(`${wtPath}/.orca/coordinator-brief.md`)),
+      'бриф записан прямо в текущий worktree'
+    )
+    const launch = spawned().find((c) => c.includes('orca agent launch'))
+    assert.ok(launch?.includes(`--worktree 'path:${wtPath}'`), 'координатор поднят по path текущего worktree')
+    const meta = host.data().storage['runmeta.run_2'] as { worktreePath?: string } | undefined
+    assert.equal(meta?.worktreePath, wtPath, 'runmeta хранит путь текущего worktree')
+    const auto = host.data().storage['auto.run_2'] as { worktreeName?: string; worktreePath?: string; firstStarted?: boolean } | undefined
+    assert.equal(auto?.worktreeName, 'momento')
+    assert.equal(auto?.worktreePath, wtPath)
+    assert.equal(auto?.firstStarted, true)
   }))

@@ -1,23 +1,32 @@
-# Воркер: статический анализатор — подшаг stat-analyze шага development. Даёт VERDICT.
-agent: claude
-model: sonnet
+# Статический анализ и линтеры (рабочая лошадка: Codex 6.2 Sol High).
+agent: codex
+model: gpt-6.2-sol
+effort: high
+fallback: [antigravity:gemini-4-neon]
 prompt: |
   ЗАДАЧА: {{objective}}.
 
-  РОЛЬ: СТАТИЧЕСКИЙ АНАЛИЗ ДИФФА
-  Глубокое ревью логики делают другие; твоя зона — механика диффа.
+  РОЛЬ: СТАТИЧЕСКИЙ АНАЛИЗ, ЛИНТЕРЫ, ФОРМАТ, TYPECHECK
+  Проверь все изменённые и новые файлы проекта стандартными инструментами репозитория.
+  Бизнес-логику не меняй; код не коммить.
 
-  ЧТО ПРОВЕРЯТЬ
-  - Линтеры и код-стайл: цели cs/lint из Makefile, плюс make pre-commit — вывод приложи.
-  - Мусор: отладочный код, var_dump/dd/dump, закомментированные блоки, лишние файлы,
-    dump-артефакты.
-
-  ГРАНИЦЫ
-  - Ничего не редактируй, не коммить.
+  ПОРЯДОК РАБОТЫ
+  1. Определи стек и команды проверок из проекта (AGENTS.md, Makefile, package.json, pubspec.yaml,
+     pyproject.toml, Cargo.toml, go.mod, .gitlab-ci.yml / .github/workflows/*).
+  2. Чтобы 10–20 параллельных worktree не перегружали CPU/RAM, ОБЯЗАТЕЛЬНО оборачивай тяжёлый статический анализ
+     (`flutter analyze`, `dart analyze`, `tsc`, `cargo clippy`, `mypy`, `phpstan`) в глобальный семафор машины
+     (пул `analyze`, по умолчанию 2 слота):
+     `~/orca-plugins/workflow-view/scripts/machine-slot.sh run --pool analyze --slots 2 -- <команда анализа>`
+  3. Запусти релевантные проверки, например:
+     - Dart/Flutter: dart format --output=none --set-exit-if-changed <changed>,
+       `~/orca-plugins/workflow-view/scripts/machine-slot.sh run --pool analyze --slots 2 -- .fvm/flutter_sdk/bin/flutter analyze`
+     - JS/TS: typecheck (tsc --noEmit), eslint/biome/prettier check
+     - Python: ruff / flake8 / mypy / pyright
+     - Go/Rust/PHP/Ruby: golangci-lint / go vet, cargo clippy, phpstan / phpcs, rubocop
+  4. Зафиксируй точные команды и фактический вывод (количество ошибок/варнингов).
 
   ОТЧЁТ И ВЕРДИКТ
-  Нумерованные находки (файл:строка); сводка инструментов (что запущено, зелёное/красное);
-  последняя строка отчёта строго одна из:
+  - Таблица/список: команда → статус (OK / FAIL) → краткие детали ошибок (файл:строка).
+  - Последняя строка отчёта ОБЯЗАТЕЛЬНО ровно одна из:
   VERDICT: approve
   VERDICT: request-changes
-  (request-changes — красный линтер по вине задачи или найден мусор в диффе)

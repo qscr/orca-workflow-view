@@ -264,7 +264,7 @@
         tplSource: 'project', templates: null, tplId: null, tplFellBack: false,
         newTplOpen: false, newTplTitle: '', newTplId: '', newTplIdManual: false, newTplBasedOn: '',
         history: null,             // все раны для вкладки Run history
-        objective: '', description: '', baseBranch: '', worktreeName: '', branch: '', ctxSessions: undefined, ctxPicked: [], ctxFilter: '',
+        objective: '', description: '', baseBranch: '', worktreeName: '', worktreeMode: 'new', branch: '', ctxSessions: undefined, ctxPicked: [], ctxFilter: '',
         agent: 'claude', model: '', effort: '', worktree: '', raiseModel: '', models: undefined, modelOpen: false, agentOpen: false,
         startFor: null,           // task id with the start form open
         openStep: {},            // task ids expanded: gate, report, retry live inside the step (несколько одновременно)
@@ -287,7 +287,7 @@
       const PERSIST = {
         tab: (v) => ['runs', 'templates', 'history', 'settings'].includes(v),
         runId: () => true, tplSource: (v) => ['library', 'project'].includes(v),
-        tplId: () => true, objective: () => true, description: () => true, baseBranch: () => true, worktreeName: () => true, branch: () => true, ctxPicked: () => true, raiseModel: () => true,
+        tplId: () => true, objective: () => true, description: () => true, baseBranch: () => true, worktreeName: () => true, worktreeMode: (v) => ['new', 'current'].includes(v), branch: () => true, ctxPicked: () => true, raiseModel: () => true,
         agent: () => true, model: () => true, effort: () => true, worktree: () => true
       }
       const remember = async (key, value) => {
@@ -526,19 +526,34 @@
         S.job = { status: 'running', step: 'run-create', error: null, runId: null, kind: 'instantiate', label: tpl.title, id: 'current' }
         render()
         try {
-          // цель опциональна: пустая — координатор сам спросит в чате, что делаем
-          if (S.worktreeName.trim() === '') throw new Error('заполни имя ворктри')
+          const useCurrent = S.worktreeMode === 'current'
+          let currentPath = S.sessionPath
+          if (useCurrent && !currentPath) {
+            try {
+              const r = await req('session.workspace', undefined, 20000)
+              currentPath = r.path ?? null
+              S.sessionPath = currentPath
+            } catch { /* handled below */ }
+          }
+          if (useCurrent) {
+            if (!currentPath) throw new Error('не удалось определить текущий worktree — открой нужный workspace в Orca')
+          } else {
+            if (S.worktreeName.trim() === '') throw new Error('заполни имя ворктри')
+          }
           if (!S.project) await loadProject()
+          const currentName = currentPath ? currentPath.split('/').filter(Boolean).pop() || 'current' : ''
           const answer = await req('template.instantiate', {
             source: S.tplFellBack ? 'library' : S.tplSource,
             projectPath: S.project?.path ?? null,
             templateId: tpl.id, objective: S.objective.trim(),
             description: S.description.trim() === '' ? null : S.description.trim(),
-            baseBranch: S.baseBranch.trim() === '' ? null : S.baseBranch.trim(),
-            branch: S.branch.trim() === '' ? null : S.branch.trim(),
+            baseBranch: useCurrent || S.baseBranch.trim() === '' ? null : S.baseBranch.trim(),
+            branch: useCurrent || S.branch.trim() === '' ? null : S.branch.trim(),
             context: ctxValue(),
             raiseModel: S.raiseModel.trim() === '' ? null : S.raiseModel.trim(),
-            worktreeName: S.worktreeName.trim(), agent: S.agent
+            worktreeMode: useCurrent ? 'current' : 'new',
+            worktreePath: useCurrent ? currentPath : null,
+            worktreeName: useCurrent ? currentName : S.worktreeName.trim(), agent: S.agent
           })
           for (let i = 0; i < 40; i++) {
             await new Promise((r) => setTimeout(r, 2000))
@@ -864,7 +879,7 @@
             if (key in S) S[key] = node.value
             await remember(key, node.value)
             if (key === 'tplSource') { S.templates = null; S.tplId = null; S.tplFellBack = false; S.newTplOpen = false; render(); void loadTemplates() }
-            else if (key === 'tplId') render()
+            else if (key === 'tplId' || key === 'worktreeMode') render()
             if (key === 'runId') void loadState()
             if (key === 'tab') render()
           }
@@ -1340,11 +1355,21 @@
           `<div class="card"><h2>Поднять Run</h2>
             <label class="f"><span>заголовок (опц.) — короткое имя рана</span><input data-bind="objective" value="${esc(S.objective)}" placeholder="например, «Выбор мастера на экране записи»"/></label>
             <label class="f" title="Постановка задачи, требования, ссылки на Figma/доки, ограничения — попадёт координатору и в задачу; пусто — координатор сам уточнит в чате"><span>описание задачи / контекст (опц.)</span><textarea data-bind="description" rows="4" placeholder="Что делаем, требования, ссылки на Figma/доки, ограничения… (пусто — координатор сам расспросит в чате)">${esc(S.description)}</textarea></label>
-            <div class="grid2">
-              <label class="f"><span>base branch (опц.)</span><input data-bind="baseBranch" value="${esc(S.baseBranch)}" placeholder="master"/></label>
-              <label class="f"><span>имя ворктри</span><input data-bind="worktreeName" value="${esc(S.worktreeName)}" placeholder="feature-x"/></label>
-            </div>
-            <label class="f" title="Пусто — Orca сам даст ветку <логин>/<имя-ворктри>; заполнено — точное имя ветки без логина"><span>ветка (опц.)</span><input data-bind="branch" value="${esc(S.branch)}" placeholder="feat/momento-release"/></label>
+            <label class="f"><span>worktree</span>
+              <select data-bind-select="worktreeMode">
+                <option value="new"${S.worktreeMode !== 'current' ? ' selected' : ''}>Создать новый worktree</option>
+                <option value="current"${S.worktreeMode === 'current' ? ' selected' : ''}>В текущем worktree${S.sessionPath ? ` (${esc(S.sessionPath.split('/').filter(Boolean).pop())})` : ''}</option>
+              </select>
+            </label>
+            ${S.worktreeMode === 'current'
+              ? (S.sessionPath
+                  ? `<div class="tiny muted" style="margin:2px 0 6px">Ран и координатор запустятся прямо в текущем worktree: <code>${esc(S.sessionPath.split('/').filter(Boolean).pop())}</code></div>`
+                  : `<div class="callout warning tiny" style="margin:2px 0 6px">Текущий worktree пока не определён — при запуске определим автоматически.</div>`)
+              : `<div class="grid2">
+                  <label class="f"><span>base branch (опц.)</span><input data-bind="baseBranch" value="${esc(S.baseBranch)}" placeholder="master"/></label>
+                  <label class="f"><span>имя ворктри</span><input data-bind="worktreeName" value="${esc(S.worktreeName)}" placeholder="feature-x"/></label>
+                </div>
+                <label class="f" title="Пусто — Orca сам даст ветку <логин>/<имя-ворктри>; заполнено — точное имя ветки без логина"><span>ветка (опц.)</span><input data-bind="branch" value="${esc(S.branch)}" placeholder="feat/momento-release"/></label>`}
             <div class="f ctxfield" title="Отметь прошлые раны и живые сессии — их артефакты координатор прочитает первым делом">
               <div class="ctxtrigger" data-act="ctx-open" title="Показать/скрыть список доноров">сессии-доноры контекста (опц.)${S.ctxPicked.length > 0 ? ` — выбрано ${S.ctxPicked.length}` : ''} ${S.ctxOpen ? '▾' : '▸'}</div>
 ${!S.ctxOpen && S.ctxPicked.length > 0 ? `              <div class="ctxchips">${S.ctxPicked.map((i) => (S.ctxSessions || [])[i]).filter(Boolean).map((o) => `<span class="chip ctxchip" data-act="ctx-toggle:${S.ctxSessions.indexOf(o)}" title="клик — убрать">${o.kind === 'run' ? '📁' : '💬'} ${esc(o.label.split('·')[0].trim())} ✕</span>`).join('')}</div>` : ''}
@@ -1381,7 +1406,9 @@ ${S.modelOpen ? `              <div class="ctxlist">
         const title = missing ? 'Сначала создай недостающих воркеров' : raising ? 'Ран поднимается…' : ''
         const label = raising
           ? `<span style="display:inline-flex;align-items:center;gap:7px"><span class="spin"></span>Поднимаем…</span>`
-          : 'Поднять Run'
+          : S.worktreeMode === 'current'
+            ? 'Поднять Run в текущем'
+            : 'Поднять Run'
         return `<button class="btn primary" data-act="instantiate"${dis ? ' disabled' : ''}${title ? ` title="${esc(title)}"` : ''}>${label}</button>`
       }
 

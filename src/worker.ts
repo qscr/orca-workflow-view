@@ -2,6 +2,7 @@
 // template materialization. Runs for as long as the plugin is enabled (it owns a status
 // bar item), polls a light refresh, and pushes 'state.changed' to open panels.
 import { Bridge, BridgeError, expandHome, shellPath, sleep } from './bridge'
+import { bootstrapBundledLibrary } from './bootstrap'
 import {
   startWorkflowIpcServer,
   type WorkflowIpcInstantiateInput,
@@ -98,6 +99,11 @@ export const coordLaunch = { bootWaitMs: 8_000 }
 export const ipcServerConfig: { enabled: boolean; socketPath: string | null } = {
   enabled: true,
   socketPath: null
+}
+
+/** Test seam: auto-bootstrap bundled workflows/workers/scripts into libraryDir on activation. */
+export const libraryBootstrapConfig: { enabled: boolean } = {
+  enabled: true
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -1578,7 +1584,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     context?: string | null
     /** Модель рана: дефолт для шагов БЕЗ явной model в карточке/шаблоне. */
     raiseModel?: string | null
+    /** 'current' — поднять ран прямо в текущем worktree без создания нового. */
+    worktreeMode?: 'new' | 'current'
+    /** Явный путь текущего worktree при worktreeMode === 'current'. */
+    worktreePath?: string | null
   }): Promise<string> {
+    const useCurrentWorktree = input.worktreeMode === 'current'
+    const currentWorktreePath = useCurrentWorktree
+      ? (input.worktreePath?.trim() || (await resolveCurrentWorkspacePath()))
+      : null
+    if (useCurrentWorktree && !currentWorktreePath) {
+      throw new BridgeError('не удалось определить текущий worktree — открой нужный workspace в Orca', 'no_terminal')
+    }
+    const effectiveWorktreeName = useCurrentWorktree
+      ? (currentWorktreePath!.split('/').filter(Boolean).pop() || input.worktreeName.trim() || 'current')
+      : input.worktreeName.trim()
     const projectPath = input.projectPath ?? (await detectProject().catch(() => null))?.path ?? null
     if (projectPath) bridge.pin(projectPath)
     const template = await loadTemplate(input.source, projectPath, input.templateId)
@@ -1611,8 +1631,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const vars: Record<string, string> = {
           objective: combinedObjective === '' ? 'Заголовок не задан; полную постановку передаст координатор после уточнения.' : combinedObjective,
           repo: projectPath ?? '',
-          base_branch: input.baseBranch ?? '',
-          worktree: input.worktreeName
+          base_branch: useCurrentWorktree ? '' : (input.baseBranch ?? ''),
+          worktree: effectiveWorktreeName
         }
         // Название рана — ровно то, что ввёл человек (первая строка, до 120 символов);
         // префикс титула шаблона убран — «development — …» не имел отношения к вводу.
@@ -1623,6 +1643,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         // Which project this Run belongs to, so the panel can scope its Runs list.
         await orca.storage.set(`runmeta.${run.runId}`, {
           projectPath,
+          ...(currentWorktreePath ? { worktreePath: currentWorktreePath } : {}),
           templateId: template.id,
           objective: input.objective,
           description: descriptionSeed === '' ? null : descriptionSeed,
@@ -1752,10 +1773,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (taskId) autoGates[taskId] = { goto: unit.onSkip?.goto ?? null }
         }
         await orca.storage.set(`auto.${run.runId}`, {
-          worktreeName: input.worktreeName,
+          worktreeName: effectiveWorktreeName,
+          ...(currentWorktreePath ? { worktreePath: currentWorktreePath } : {}),
           repoPath: projectPath,
-          baseBranch: input.baseBranch,
-          firstStarted: false,
+          baseBranch: useCurrentWorktree ? null : input.baseBranch,
+          firstStarted: useCurrentWorktree,
           tasks: autoTasks,
           reviews: autoReviews,
           optionals: autoOptionals,
@@ -1769,55 +1791,58 @@ export default function activate(orca: OrcaWorkerApi): void {
           driver: 'coordinator',
           coordinatorTerminal: null
         })
-        // The run is led by a live coordinator agent. First materialize the run's own
-        // worktree workspace (what a person expects to appear when a run starts), then
-        // launch the coordinator session THERE — the main checkout stays untouched.
+        // The run is led by a live coordinator agent. Either reuse the current worktree
+        // directly (worktreeMode === 'current') or materialize a dedicated worktree first.
         try {
-          const baseFlag = input.baseBranch ? ` --base-branch ${shellQuote(input.baseBranch)}` : ''
-          // Явная ветка (--branch) подменяет сконструированное <логин>/<имя> целиком;
-          // в имя ветки разрешён ограниченный набор символов git — остальное срезаем.
-          const rawBranch = typeof input.branch === 'string' ? input.branch.trim() : ''
-          const branchFlag = rawBranch !== '' ? ` --branch ${shellQuote(rawBranch.replace(/[^A-Za-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '') || rawBranch)}` : ''
-          // Имя ворктри занято ЖИВЫМ раном — суффиксуем -2, -3, … (два рана в одном
-          // ворктри перебивают привязку панели). Но если ранов на нём нет — имя даём
-          // использовать повторно: продолжение работы в том же ворктри (план/openspec
-          // остаются на месте) важнее формальной уникальности имени.
-          const wantedName = input.worktreeName
-          let worktreeName = wantedName
-          try {
-            const taken = await bridge.json<{ result?: { worktrees?: Array<{ displayName?: string; path?: string }> } }>('orca worktree list --json')
-            const names = new Set<string>()
-            for (const w of taken.result?.worktrees ?? []) {
-              if (w.displayName) names.add(w.displayName)
-              const tail = (w.path ?? '').split('/').pop()
-              if (tail) names.add(tail)
-            }
-            if (names.has(worktreeName)) {
-              const busy = (await listRuns()).some((r) => (r.worktreePath ?? '').endsWith(`/${worktreeName}`))
-              if (busy) {
-                let n = 2
-                while (names.has(`${worktreeName}-${n}`)) n++
-                worktreeName = `${worktreeName}-${n}`
+          let worktreeName = effectiveWorktreeName
+          let runWorktreePath: string | null = currentWorktreePath
+          if (!useCurrentWorktree) {
+            const baseFlag = input.baseBranch ? ` --base-branch ${shellQuote(input.baseBranch)}` : ''
+            // Явная ветка (--branch) подменяет сконструированное <логин>/<имя> целиком;
+            // в имя ветки разрешён ограниченный набор символов git — остальное срезаем.
+            const rawBranch = typeof input.branch === 'string' ? input.branch.trim() : ''
+            const branchFlag = rawBranch !== '' ? ` --branch ${shellQuote(rawBranch.replace(/[^A-Za-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '') || rawBranch)}` : ''
+            // Имя ворктри занято ЖИВЫМ раном — суффиксуем -2, -3, … (два рана в одном
+            // ворктри перебивают привязку панели). Но если ранов на нём нет — имя даём
+            // использовать повторно: продолжение работы в том же ворктри (план/openspec
+            // остаются на месте) важнее формальной уникальности имени.
+            const wantedName = effectiveWorktreeName
+            try {
+              const taken = await bridge.json<{ result?: { worktrees?: Array<{ displayName?: string; path?: string }> } }>('orca worktree list --json')
+              const names = new Set<string>()
+              for (const w of taken.result?.worktrees ?? []) {
+                if (w.displayName) names.add(w.displayName)
+                const tail = (w.path ?? '').split('/').pop()
+                if (tail) names.add(tail)
               }
+              if (names.has(worktreeName)) {
+                const busy = (await listRuns()).some((r) => (r.worktreePath ?? '').endsWith(`/${worktreeName}`))
+                if (busy) {
+                  let n = 2
+                  while (names.has(`${worktreeName}-${n}`)) n++
+                  worktreeName = `${worktreeName}-${n}`
+                }
+              }
+            } catch {
+              // списка ворктри нет — создаём с именем как есть; Orca сам скажет, если занято
             }
-          } catch {
-            // списка ворктри нет — создаём с именем как есть; Orca сам скажет, если занято
+            if (worktreeName !== wantedName) input.worktreeName = worktreeName
+            await bridge.run(
+              `orca worktree create --repo path:${shellQuote(projectPath ?? '.')} --name ${shellQuote(worktreeName)}${baseFlag}${branchFlag} --json || true`,
+              90_000
+            )
           }
-          if (worktreeName !== wantedName) input.worktreeName = worktreeName
-          await bridge.run(
-            `orca worktree create --repo path:${shellQuote(projectPath ?? '.')} --name ${shellQuote(worktreeName)}${baseFlag}${branchFlag} --json || true`,
-            90_000
-          )
           const list = await orca.host.call<{ workspaces: Array<{ id: string; name: string; path: string }> }>('workspace.list', undefined)
-          const runWorktree = list.workspaces.find((w) => w.name === input.worktreeName)
-            ?? list.workspaces.find((w) => w.path.endsWith(`/${input.worktreeName}`))
+          const runWorktree = (runWorktreePath ? list.workspaces.find((w) => w.path === runWorktreePath) : undefined)
+            ?? list.workspaces.find((w) => w.name === worktreeName)
+            ?? list.workspaces.find((w) => w.path.endsWith(`/${worktreeName}`))
           const home = runWorktree ?? list.workspaces.find((w) => w.path === projectPath) ?? list.workspaces[0]
           const coordinator = specialists.find((sp) => sp.slug === 'coordinator')
           const brief = coordinatorBrief(
             run.runId,
             template,
             objectiveSeed,
-            input.worktreeName,
+            worktreeName,
             projectPath,
             input.context ?? null,
             descriptionSeed === '' ? null : descriptionSeed
@@ -1825,12 +1850,14 @@ export default function activate(orca: OrcaWorkerApi): void {
           // The brief lives as a file too: any session in the run's worktree can pick up the
           // coordinator role (run-use + read the brief) — the role is portable, not nailed
           // to the one session the plugin launched.
-          let runWorktreePath: string | null = null
           try {
-            const wts = await bridge.json<{ result?: { worktrees?: Array<{ displayName?: string; path?: string }> } }>('orca worktree list --json')
-            const wtPath = (wts.result?.worktrees ?? []).find(
-              (w) => w.displayName === input.worktreeName || (w.path ?? '').endsWith(`/${input.worktreeName}`)
-            )?.path
+            let wtPath: string | undefined = runWorktreePath ?? undefined
+            if (!wtPath) {
+              const wts = await bridge.json<{ result?: { worktrees?: Array<{ displayName?: string; path?: string }> } }>('orca worktree list --json')
+              wtPath = (wts.result?.worktrees ?? []).find(
+                (w) => w.displayName === worktreeName || (w.path ?? '').endsWith(`/${worktreeName}`)
+              )?.path
+            }
             runWorktreePath = wtPath ?? null
             if (wtPath) {
               const autoBefore = await loadAuto(run.runId)
@@ -1850,7 +1877,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           // CLI `orca agent launch` waits for the agent properly, so the coordinator starts
           // through it, in the run's own worktree; one verification + retry as a belt.
           const launchVerified = async (): Promise<string> => {
-            const selector = runWorktreePath ? `path:${runWorktreePath}` : `name:${input.worktreeName}`
+            const selector = runWorktreePath ? `path:${runWorktreePath}` : `name:${worktreeName}`
             const coordAgent = coordinator?.agent ?? input.agent
             const coordModelFlag = coordinator?.model ? ` --model ${shellQuote(coordinator.model)}` : ''
             const coordEffortFlag = coordinator?.model && coordinator?.effort ? ` --effort ${shellQuote(coordinator.effort)}` : ''
@@ -2859,24 +2886,29 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('bridge.debug', async () => bridge.stats())
 
+  async function resolveCurrentWorkspacePath(): Promise<string | null> {
+    try {
+      const context = await Promise.race([
+        orca.host.call<{ workspaceId?: string; branch: string; displayName: string } | null>('workspace.readContext', undefined),
+        sleep(3_000).then(() => null)
+      ])
+      if (!context) return null
+      // Список воркспейсов берём у хоста, не через мост: мост бывает занят живым координатором,
+      // и привязка рана к сессии не должна зависеть от очереди команд терминала.
+      const list = await orca.host.call<{ workspaces?: Array<{ id?: string; path?: string; name?: string; displayName?: string; branch?: string | null }> }>('workspace.list', undefined)
+      const ws = (context.workspaceId ? (list.workspaces ?? []).find((w) => w.id === context.workspaceId) : undefined)
+        ?? (list.workspaces ?? []).find((w) => (w.displayName ?? w.name) === context.displayName)
+        ?? (list.workspaces ?? []).find((w) => w.branch != null && w.branch === context.branch)
+      return ws?.path ?? null
+    } catch {
+      return null
+    }
+  }
+
   /** The focused workspace's path — the session the panel lives in; runs bind to it. */
   orca.panels.handle('session.workspace', async () => {
     everUsed = true
-    try {
-      const context = await Promise.race([
-        orca.host.call<{ branch: string; displayName: string } | null>('workspace.readContext', undefined),
-        sleep(3_000).then(() => null)
-      ])
-      if (!context) return { path: null }
-      // Список воркспейсов берём у хоста, не через мост: мост бывает занят живым координатором,
-      // и привязка рана к сессии не должна зависеть от очереди команд терминала.
-      const list = await orca.host.call<{ workspaces?: Array<{ path?: string; name?: string; displayName?: string; branch?: string | null }> }>('workspace.list', undefined)
-      const ws = (list.workspaces ?? []).find((w) => (w.displayName ?? w.name) === context.displayName)
-        ?? (list.workspaces ?? []).find((w) => w.branch != null && w.branch === context.branch)
-      return { path: ws?.path ?? null }
-    } catch {
-      return { path: null }
-    }
+    return { path: await resolveCurrentWorkspacePath() }
   })
 
   /** Available models from Orca's agent catalog (per agent, as discovered on this machine):
@@ -2957,6 +2989,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       .replace(/^-+|-+$/g, '')
       .slice(0, 32)
     return slug || `wf-${Date.now().toString(36).slice(-5)}`
+  }
+
+  if (libraryBootstrapConfig.enabled && !process.env.NODE_TEST_CONTEXT) {
+    void libraryDir()
+      .then((dir) => {
+        const res = bootstrapBundledLibrary({ libraryDir: dir })
+        if (res.workflowsCreated.length || res.workersCreated.length || res.scriptsSynced.length) {
+          orca.log(
+            `bootstrapped library (${dir}): workflows=${res.workflowsCreated.length}, workers=${res.workersCreated.length}, scripts=${res.scriptsSynced.length}`
+          )
+        }
+      })
+      .catch((err) => orca.log(`library bootstrap error: ${message(err)}`))
   }
 
   const shouldStartIpc =

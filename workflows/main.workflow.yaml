@@ -1,21 +1,23 @@
-# workflow-view: layout plan:40,182; plan-review:40,472; development:40,630; code-review:40,920; tests:40,1298; commit:40,1544
+# Полная разработка фичи:
+# Мозги (Antigravity Gemini 4 Neon, fallback → Opus 5.5): координатор, план, ревью плана/архитектуры,
+#   проверка реализации против плана, код-ревью, финальная сверка перед коммитом.
+# Рабочие лошадки (Codex 6.2 Sol High): сбор фактов, разработка (swarm ≤3), статанализ, тесты, локальный коммит.
 id: main
-title: 'development'
+title: 'Разработка фичи'
 steps:
   - id: plan
-    title: 'План (openspec)'
+    title: 'План'
     worker: planner
     sub:
-      - { id: docs-research, title: 'Изучение документации и требований', worker: docs-researcher, phase: before_start }
-      - { id: code-research, title: 'Ресерч по коду', worker: code-researcher, phase: before_start }
-      - { id: web-search, title: 'Поиск необходимой информации', worker: web-searcher, phase: before_start, optional: true }
-      - { id: ba-review, title: 'Ревью бизнес дизайна', worker: ba-reviewer, phase: before_start, optional: true }
+      - { id: code-research, title: 'Ресёрч по коду', worker: code-researcher, phase: before_start }
+      - { id: docs-research, title: 'Документация и требования', worker: docs-researcher, phase: before_start, optional: true }
+      - { id: web-search, title: 'Внешние доки и версии', worker: web-searcher, phase: before_start, optional: true }
   - id: plan-review
     title: 'Ревью плана'
     worker: plan-reviewer
     deps: [plan]
     gate:
-      question: 'Подтверждаем план?'
+      question: 'Подтверждаем план реализации?'
       options: [approve, request-changes]
     on_reject: { goto: plan, max_rounds: 3 }
     sub:
@@ -25,27 +27,32 @@ steps:
     worker: developer
     deps: [plan-review]
     sub:
-      - { id: stat-analyze, title: 'Статический анализ', worker: stat-analyzer, phase: before_end }
-      - { id: plan-diff-review, title: 'Соответствие плану', worker: plan-diff-reviewer, phase: before_end }
+      - { id: stat-analyze, title: 'Статический анализ и линтеры', worker: stat-analyzer, phase: before_end }
+      - { id: plan-diff-review, title: 'Проверка реализации мозгами (diff vs план)', worker: plan-diff-reviewer, phase: before_end }
   - id: code-review
     title: 'Ревью кода'
     deps: [development]
     on_reject: { goto: development, max_rounds: 3 }
     sub:
-      - { id: backend-review, title: 'Ревью бекенда', worker: backend-reviewer, phase: parallel }
-      - { id: frontend-review, title: 'Ревью фронта', worker: frontend-reviewer, phase: parallel, optional: true }
+      - { id: core-code-review, title: 'Основное код-ревью', worker: code-reviewer, phase: parallel }
+      - { id: frontend-review, title: 'Ревью UI / фронтенда', worker: frontend-reviewer, phase: parallel, optional: true }
       - { id: security-review, title: 'Ревью безопасности', worker: security-reviewer, phase: parallel, optional: true }
   - id: tests
     title: 'Тесты'
     deps: [code-review]
     on_reject: { goto: development, max_rounds: 3 }
     sub:
-      - { id: test-api, title: 'API/бэкенд', worker: api-tester, phase: parallel }
-      - { id: test-ui, title: 'Фронт/UI', worker: ui-tester, phase: parallel, optional: true }
-      - { id: design-review, title: 'Фронт/UI', worker: design-reviewer, phase: parallel, optional: true }
-  - id: commit
-    title: 'Коммит'
-    worker: committer
+      - { id: test-suite, title: 'Прогон тестов проекта', worker: test-runner, phase: parallel }
+      - { id: test-ui, title: 'UI / E2E тесты', worker: ui-tester, phase: parallel, optional: true }
+  - id: pre-commit
+    title: 'Финальная сверка перед коммитом'
+    worker: pre-commit-verifier
     deps: [tests]
-    sub:
-      - { id: qa-doc-write, title: 'Подготовка документации для QA', worker: qa-doc-writer, phase: before_end }
+    gate:
+      question: 'Всё проверено. Делаем локальный коммит (или skip — оставить без коммита)?'
+      options: [approve, request-changes, skip]
+    on_reject: { goto: development, max_rounds: 3 }
+  - id: commit
+    title: 'Локальный коммит'
+    worker: committer
+    deps: [pre-commit]

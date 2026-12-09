@@ -166,17 +166,30 @@ cat .orca/coordinator-brief.md                    # взять флоу и пр�
 
 Для ранов, поднятых до появления координатора, остаётся кодовый автопилот (fallback).
 
-## Установка
+## Установка (для коллег)
 
 ```sh
-orca plugin install git@github.com:EmptyWave/orca-workflow.git --approve <fingerprint>
+orca plugin install git@github.com:EmptyWave/orca-workflow.git
+# Orca покажет запрашиваемые права и fingerprint — подтверди командой:
+orca plugin enable workflow-view --approve <fingerprint>
+# Обновления в будущем:
+orca plugin update
 ```
 
 Требуется Orca ≥ 1.4.248. Плагин запрашивает: терминалы (мост к CLI), workspace,
 чтение агентов и запуск агентских сессий (координатор), storage/settings.
 
+При первом запуске плагин **автоматически разворачивает** встроенную библиотеку
+в `~/orca-plugins/workflow-view/` (не перезаписывая твои правки в существующих YAML):
+- `workflows/` — готовые шаблоны (`bugfix`, `main`, `research`, `rework`);
+- `workers/` — карточки воркеров (`coordinator`, `bug-investigator`, `developer`, `test-runner`, `stat-analyzer`, `ui-tester`, ревьюеры и др.);
+- `scripts/machine-slot.sh` — глобальный семафор машины (пулы `sim` / `test` / `analyze`), чтобы 10–20 параллельных worktree не перегружали CPU/RAM.
+
 Первый запуск в проекте: открой панель Workflow → «Шаблоны» → источник «Библиотека» →
-«↳ в проект» — шаблон и карточки воркеров скопируются в `<repo>/.orca/`.
+«↳ в проект» (или запускай Run напрямую из библиотечного шаблона в новом или текущем worktree).
+
+Для Flutter-разработки с изолированными iOS-симуляторами per-worktree поставь дополнительно
+плагин-компаньон **`orca-flutter-annotator`** — он сам принесёт `worktree-sim.sh` и UI управления эталоном и очередью слотов.
 
 ## Разработка
 

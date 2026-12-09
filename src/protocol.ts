@@ -220,6 +220,8 @@ declare module 'orca' {
         branch?: string | null
         context?: string | null
         raiseModel?: string | null
+        worktreeMode?: 'new' | 'current'
+        worktreePath?: string | null
         worktreeName: string
         agent: string
       }
